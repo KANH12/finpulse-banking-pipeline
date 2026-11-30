@@ -416,7 +416,7 @@ with tab_biz:
 
         st.divider()
 
-        col_l, col_r = st.columns([1, 1.45])
+        col_l, col_r = st.columns(2)
 
         with col_l:
             _label("Risk Segment Distribution")
