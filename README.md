@@ -34,7 +34,7 @@ IBM synthetic transaction CSVs
 Amazon S3 /raw
   users.parquet | cards.parquet | transactions.parquet
           |
-          | EventBridge Scheduler (rate: 5 minutes)
+          | EventBridge Scheduler (default: rate 2 hours)
           v
 Lambda container: one orchestrated micro-batch cycle
           |
@@ -161,6 +161,7 @@ AWS_SECRET_ACCESS_KEY=...
 AWS_REGION=ap-southeast-2
 S3_BUCKET=finpulse-lake
 BATCH_SIZE=10
+SCHEDULE_EXPRESSION=rate(2 hours)
 ```
 
 ### 3. Prepare the raw layer once
@@ -203,11 +204,11 @@ The repository includes a Lambda container image and deployment helpers.
 # Build and push the image after setting the ECR URI in the environment.
 python scripts/push_ecr_image.py
 
-# Create or update the Lambda container and its five-minute EventBridge schedule.
+# Create or update the Lambda container and its two-hour EventBridge schedule.
 python scripts/deploy_aws.py
 ```
 
-The deploy script configures a batch size of 10 and a `rate(5 minutes)` EventBridge Scheduler expression. Review IAM permissions and image URI before running it in your AWS account.
+The deploy script defaults to a batch size of 10 and a `rate(2 hours)` EventBridge Scheduler expression. This is a cost-safe micro-batch cadence for the prototype: it reduces invocations twenty-fourfold compared with the earlier five-minute schedule while preserving incremental processing. The existing schedule name is retained so redeployment updates the current schedule instead of creating a second trigger. Review Lambda duration, Free Tier usage, IAM permissions, and image URI before increasing the cadence.
 
 ## Limitations
 

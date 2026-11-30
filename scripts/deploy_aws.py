@@ -11,7 +11,12 @@ load_dotenv()
 REGION = os.getenv("AWS_REGION", "ap-southeast-2")
 BUCKET = os.getenv("S3_BUCKET", "finpulse-lake")
 FUNCTION_NAME = "finpulse-microbatch-pipeline"
-SCHEDULE_NAME = "finpulse-pipeline-every-5-min"
+# Keep the deployed schedule identifier configurable.  The legacy default name
+# is retained so an existing schedule is updated instead of creating a second
+# concurrent trigger.
+SCHEDULE_NAME = os.getenv("SCHEDULE_NAME", "finpulse-pipeline-every-5-min")
+SCHEDULE_EXPRESSION = os.getenv("SCHEDULE_EXPRESSION", "rate(2 hours)")
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "10"))
 LAMBDA_ROLE = "finpulse-microbatch-lambda-role"
 SCHEDULER_ROLE = "finpulse-microbatch-scheduler-role"
 IMAGE_URI = os.environ["FINPULSE_IMAGE_URI"]
@@ -48,7 +53,7 @@ lambda_role_arn = ensure_role(LAMBDA_ROLE, "lambda.amazonaws.com", lambda_policy
 environment = {
     "Variables": {
         "S3_BUCKET": BUCKET,
-        "BATCH_SIZE": "10",
+        "BATCH_SIZE": str(BATCH_SIZE),
         "SCHEDULER_MANAGED": "true",
     }
 }
@@ -85,13 +90,16 @@ scheduler_policy = {
 scheduler_role_arn = ensure_role(SCHEDULER_ROLE, "scheduler.amazonaws.com", scheduler_policy)
 schedule = {
     "Name": SCHEDULE_NAME,
-    "ScheduleExpression": "rate(5 minutes)",
+    # Every two hours is the cost-safe default for this educational micro-batch
+    # prototype.  Override SCHEDULE_EXPRESSION only after reviewing Lambda
+    # duration and Free Tier usage.
+    "ScheduleExpression": SCHEDULE_EXPRESSION,
     "FlexibleTimeWindow": {"Mode": "OFF"},
     "State": "ENABLED",
     "Target": {
         "Arn": function_arn,
         "RoleArn": scheduler_role_arn,
-        "Input": json.dumps({"batch_size_override": 10}),
+        "Input": json.dumps({"batch_size_override": BATCH_SIZE}),
     },
 }
 try:
@@ -99,4 +107,15 @@ try:
 except scheduler.exceptions.ConflictException:
     scheduler.update_schedule(**schedule)
 
-print(json.dumps({"function": FUNCTION_NAME, "schedule": SCHEDULE_NAME, "region": REGION, "batch_size": 10}, indent=2))
+print(
+    json.dumps(
+        {
+            "function": FUNCTION_NAME,
+            "schedule": SCHEDULE_NAME,
+            "schedule_expression": SCHEDULE_EXPRESSION,
+            "region": REGION,
+            "batch_size": BATCH_SIZE,
+        },
+        indent=2,
+    )
+)
