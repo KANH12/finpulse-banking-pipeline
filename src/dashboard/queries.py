@@ -39,18 +39,24 @@ def _ingestion_window_clause(start_date: date | None, end_date: date | None) -> 
     return f"WHERE {' AND '.join(predicates)}" if predicates else ""
 
 
+def _count_query(con: duckdb.DuckDBPyConnection, query: str) -> int:
+    """Run a scalar count query and safely handle an empty result."""
+    row = con.execute(query).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 @st.cache_data(ttl=60)
 def load_ingestion_date_bounds() -> tuple[date | None, date | None]:
     """Return the operational date range currently present in Gold."""
     con = _get_con()
     try:
-        lower, upper = con.execute(f"""
+        row = con.execute(f"""
             SELECT
                 CAST(MIN(ingestion_timestamp) AS DATE),
                 CAST(MAX(ingestion_timestamp) AS DATE)
             FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
         """).fetchone()
-        return lower, upper
+        return (row[0], row[1]) if row is not None else (None, None)
     except Exception:
         logger.exception("Failed to load ingestion date bounds")
         return None, None
@@ -61,14 +67,14 @@ def load_pipeline_health() -> dict:
     settings = get_settings()
     con = _get_con()
     try:
-        bronze = con.execute(f"""
+        bronze = _count_query(con, f"""
             SELECT COUNT(*) AS total
             FROM read_parquet('s3://{settings.s3_bucket}/{settings.s3_prefix_bronze}*.parquet')
-        """).fetchone()[0]
-        silver = con.execute(f"""
+        """)
+        silver = _count_query(con, f"""
             SELECT COUNT(*) AS total
             FROM read_parquet('s3://{settings.s3_bucket}/{settings.s3_prefix_silver}*.parquet')
-        """).fetchone()[0]
+        """)
         return {"bronze_total": bronze, "silver_total": silver, "health_score": round(silver / bronze * 100, 1) if bronze else 0}
     except Exception:
         logger.exception("Failed to load pipeline health metrics")

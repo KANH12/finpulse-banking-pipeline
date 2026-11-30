@@ -488,7 +488,7 @@ with tab_biz:
                 st.plotly_chart(fig, width="stretch")
 
                 _label("Latest Ingestion Days")
-                latest_days = trend_df.sort_values("day", ascending=False).head(5).copy()
+                latest_days = trend_df.sort_values("day", ascending=False).head(3).copy()
                 latest_days["Review rate"] = (
                     latest_days["risk_count"] / latest_days["txn_count"] * 100
                 ).fillna(0).round(1).astype(str) + "%"
