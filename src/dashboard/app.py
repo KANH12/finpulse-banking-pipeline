@@ -29,6 +29,7 @@ from src.dashboard.queries import (
     load_pipeline_health,
     load_error_breakdown,
     load_quarantine_records,
+    load_ingestion_date_bounds,
     load_risk_summary,
     load_risk_drivers,
     load_recent_high_risk,
@@ -291,8 +292,36 @@ with tab_de:
 with tab_biz:
     @st.fragment(run_every=60)
     def biz_screen():
-        risk_data = load_risk_summary()
-        risk_drivers = load_risk_drivers()
+        _label("Risk Analysis Window")
+        min_ingestion_date, max_ingestion_date = load_ingestion_date_bounds()
+        start_date = end_date = None
+        if min_ingestion_date and max_ingestion_date:
+            f1, f2 = st.columns(2)
+            start_date = f1.date_input(
+                "From ingestion date",
+                value=min_ingestion_date,
+                min_value=min_ingestion_date,
+                max_value=max_ingestion_date,
+                key="risk_ingestion_start",
+            )
+            end_date = f2.date_input(
+                "To ingestion date",
+                value=max_ingestion_date,
+                min_value=min_ingestion_date,
+                max_value=max_ingestion_date,
+                key="risk_ingestion_end",
+            )
+            if start_date > end_date:
+                st.warning("The start date must be on or before the end date.")
+                return
+            st.caption(
+                "All risk metrics below use this ingestion window. The review queue remains ordered by newest ingestion time."
+            )
+        else:
+            st.caption("No ingestion dates are available yet; showing the current Gold dataset.")
+
+        risk_data = load_risk_summary(start_date, end_date)
+        risk_drivers = load_risk_drivers(start_date, end_date)
         risk_map  = {r["risk_label"]: r for r in risk_data} if risk_data else {}
 
         def _val(label, field, default=0):
@@ -415,12 +444,19 @@ with tab_biz:
                 tbl = tbl[["risk_label", "count", "Share", "Volume"]].rename(
                     columns={"risk_label": "Segment", "count": "Transactions"}
                 )
-                st.dataframe(tbl, width="stretch", hide_index=True, height=175)
+                # Fit exactly the header plus the returned risk segments; a fixed
+                # height leaves an empty phantom row whenever a segment is absent.
+                st.dataframe(
+                    tbl,
+                    width="stretch",
+                    hide_index=True,
+                    height=38 * (len(tbl) + 1) + 2,
+                )
 
         with col_r:
             _label("Daily Transaction Volume & Risk Count")
             st.caption("Bars show pipeline volume. The red line shows review-queue arrivals, helping separate higher risk from higher traffic.")
-            trend_data = load_daily_trend()
+            trend_data = load_daily_trend(start_date, end_date)
             if trend_data:
                 trend_df = pd.DataFrame(trend_data)
                 fig = go.Figure()
@@ -450,6 +486,30 @@ with tab_biz:
                     )
                 )
                 st.plotly_chart(fig, width="stretch")
+
+                _label("Latest Ingestion Days")
+                latest_days = trend_df.sort_values("day", ascending=False).head(5).copy()
+                latest_days["Review rate"] = (
+                    latest_days["risk_count"] / latest_days["txn_count"] * 100
+                ).fillna(0).round(1).astype(str) + "%"
+                latest_days = latest_days.rename(
+                    columns={
+                        "day": "Ingestion day",
+                        "txn_count": "Transactions",
+                        "risk_count": "Needs review",
+                    }
+                )
+                st.dataframe(
+                    latest_days[["Ingestion day", "Transactions", "Needs review", "Review rate"]],
+                    width="stretch",
+                    hide_index=True,
+                    height=38 * (len(latest_days) + 1) + 2,
+                    column_config={
+                        "Ingestion day": st.column_config.DateColumn("Ingestion day"),
+                        "Transactions": st.column_config.NumberColumn("Transactions", format="%,d"),
+                        "Needs review": st.column_config.NumberColumn("Needs review", format="%,d"),
+                    },
+                )
             else:
                 st.caption("No Gold data yet.")
 
@@ -460,7 +520,7 @@ with tab_biz:
         with col_m1:
             _label("MCC Category — Volume & Avg Credit Utilization")
             st.caption("Prioritize merchant categories with both meaningful spend and warm/red CUR coloring; they concentrate utilization pressure.")
-            mcc_data = load_mcc_breakdown()
+            mcc_data = load_mcc_breakdown(start_date, end_date)
             if mcc_data:
                 mcc_df = pd.DataFrame(mcc_data).head(15)
                 fig = px.bar(
@@ -487,7 +547,9 @@ with tab_biz:
         with col_m2:
             _label("Analyst Review Queue — Latest High/Critical Transactions")
             st.caption("Start here: transactions are ordered by ingestion time. CUR and Subprime explain why each case was surfaced.")
-            hr_records = load_recent_high_risk(limit=50)
+            hr_records = load_recent_high_risk(
+                limit=50, start_date=start_date, end_date=end_date
+            )
             if hr_records:
                 hr_df = pd.DataFrame(hr_records)
                 if "Amount" in hr_df.columns:

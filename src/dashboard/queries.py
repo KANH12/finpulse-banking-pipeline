@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import date
 
 import duckdb
 import streamlit as st
@@ -22,6 +23,37 @@ def _gold_fact_path() -> str:
         f"s3://{settings.s3_bucket}/{settings.s3_prefix_gold}"
         "year=*/month=*/fact_transactions.parquet"
     )
+
+
+def _ingestion_window_clause(start_date: date | None, end_date: date | None) -> str:
+    """Return a Gold predicate for an operational ingestion-date filter."""
+    predicates = []
+    if start_date:
+        predicates.append(
+            f"CAST(ingestion_timestamp AS DATE) >= DATE '{start_date.isoformat()}'"
+        )
+    if end_date:
+        predicates.append(
+            f"CAST(ingestion_timestamp AS DATE) <= DATE '{end_date.isoformat()}'"
+        )
+    return f"WHERE {' AND '.join(predicates)}" if predicates else ""
+
+
+@st.cache_data(ttl=60)
+def load_ingestion_date_bounds() -> tuple[date | None, date | None]:
+    """Return the operational date range currently present in Gold."""
+    con = _get_con()
+    try:
+        lower, upper = con.execute(f"""
+            SELECT
+                CAST(MIN(ingestion_timestamp) AS DATE),
+                CAST(MAX(ingestion_timestamp) AS DATE)
+            FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
+        """).fetchone()
+        return lower, upper
+    except Exception:
+        logger.exception("Failed to load ingestion date bounds")
+        return None, None
 
 
 @st.cache_data(ttl=60)
@@ -116,7 +148,9 @@ def load_quarantine_records(limit: int = 200, filter_error: str | None = None) -
 
 
 @st.cache_data(ttl=60)
-def load_risk_summary() -> dict:
+def load_risk_summary(
+    start_date: date | None = None, end_date: date | None = None
+) -> list[dict]:
     con = _get_con()
     try:
         result = con.execute(f"""
@@ -126,6 +160,7 @@ def load_risk_summary() -> dict:
                 SUM(Amount) AS total_amount
             FROM read_parquet('{_gold_fact_path()}',
                               hive_partitioning=true)
+            {_ingestion_window_clause(start_date, end_date)}
             GROUP BY risk_label
             ORDER BY count DESC
         """).fetchdf()
@@ -135,7 +170,9 @@ def load_risk_summary() -> dict:
 
 
 @st.cache_data(ttl=60)
-def load_risk_drivers() -> dict:
+def load_risk_drivers(
+    start_date: date | None = None, end_date: date | None = None
+) -> dict:
     """Return the signals that explain the current review queue."""
     con = _get_con()
     try:
@@ -154,6 +191,7 @@ def load_risk_drivers() -> dict:
                 ) AS dual_factor_count,
                 COUNT(*) FILTER (WHERE flag_high_velocity) AS velocity_signal_count
             FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
+            {_ingestion_window_clause(start_date, end_date)}
         """).fetchdf().iloc[0].to_dict()
     except Exception:
         logger.exception("Failed to load risk driver summary")
@@ -161,7 +199,9 @@ def load_risk_drivers() -> dict:
 
 
 @st.cache_data(ttl=60)
-def load_recent_high_risk(limit: int = 50) -> list[dict]:
+def load_recent_high_risk(
+    limit: int = 50, start_date: date | None = None, end_date: date | None = None
+) -> list[dict]:
     con = _get_con()
     try:
         result = con.execute(f"""
@@ -179,6 +219,7 @@ def load_recent_high_risk(limit: int = 50) -> list[dict]:
             FROM read_parquet('{_gold_fact_path()}',
                               hive_partitioning=true)
             WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
+            {"AND " + _ingestion_window_clause(start_date, end_date).removeprefix("WHERE ") if start_date or end_date else ""}
             ORDER BY ingestion_timestamp DESC
             LIMIT {limit}
         """).fetchdf()
@@ -188,7 +229,9 @@ def load_recent_high_risk(limit: int = 50) -> list[dict]:
 
 
 @st.cache_data(ttl=60)
-def load_mcc_breakdown() -> list[dict]:
+def load_mcc_breakdown(
+    start_date: date | None = None, end_date: date | None = None
+) -> list[dict]:
     con = _get_con()
     try:
         result = con.execute(f"""
@@ -199,6 +242,7 @@ def load_mcc_breakdown() -> list[dict]:
                 AVG(cur_ratio) AS avg_cur
             FROM read_parquet('{_gold_fact_path()}',
                               hive_partitioning=true)
+            {_ingestion_window_clause(start_date, end_date)}
             GROUP BY MCC
             ORDER BY txn_count DESC
             LIMIT 20
@@ -209,7 +253,9 @@ def load_mcc_breakdown() -> list[dict]:
 
 
 @st.cache_data(ttl=60)
-def load_daily_trend() -> list[dict]:
+def load_daily_trend(
+    start_date: date | None = None, end_date: date | None = None
+) -> list[dict]:
     con = _get_con()
     try:
         result = con.execute(f"""
@@ -220,6 +266,7 @@ def load_daily_trend() -> list[dict]:
                 COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')) AS risk_count
             FROM read_parquet('{_gold_fact_path()}',
                               hive_partitioning=true)
+            {_ingestion_window_clause(start_date, end_date)}
             GROUP BY 1
             ORDER BY 1
         """).fetchdf()
