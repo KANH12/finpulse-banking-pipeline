@@ -173,8 +173,6 @@ def load_risk_summary(
         return result.to_dict(orient="records")
     except Exception:
         return []
-
-
 @st.cache_data(ttl=60)
 def load_risk_drivers(
     start_date: date | None = None, end_date: date | None = None
@@ -221,7 +219,8 @@ def load_recent_high_risk(
                 risk_label,
                 cur_ratio,
                 flag_subprime,
-                flag_high_velocity
+                flag_high_velocity,
+                is_fraud
             FROM read_parquet('{_gold_fact_path()}',
                               hive_partitioning=true)
             WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
@@ -232,7 +231,50 @@ def load_recent_high_risk(
         return result.to_dict(orient="records")
     except Exception:
         return []
+@st.cache_data(ttl=60)
+def load_credit_review_accounts(
+    limit: int = 50, start_date: date | None = None, end_date: date | None = None
+) -> list[dict]:
+    """Return one prioritised record per user-card account needing review.
 
+    This is intentionally an account-review view, not a default prediction:
+    the most severe observed transaction signal determines its priority.
+    """
+    con = _get_con()
+    try:
+        result = con.execute(f"""
+            WITH account_signals AS (
+                SELECT
+                    "User" AS user_id,
+                    "Card" AS card_index,
+                    MAX(cur_ratio) AS peak_cur_ratio,
+                    BOOL_OR(flag_subprime) AS has_subprime_signal,
+                    COUNT(*) AS flagged_transactions,
+                    MAX(ingestion_timestamp) AS latest_signal_at,
+                    MAX(transaction_timestamp) AS latest_transaction_at,
+                    MAX(CASE WHEN risk_label = 'CRITICAL_RISK' THEN 2 ELSE 1 END) AS priority
+                FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
+                WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
+                {"AND " + _ingestion_window_clause(start_date, end_date).removeprefix("WHERE ") if start_date or end_date else ""}
+                GROUP BY 1, 2
+            )
+            SELECT
+                user_id,
+                card_index,
+                peak_cur_ratio,
+                has_subprime_signal,
+                flagged_transactions,
+                latest_signal_at,
+                latest_transaction_at,
+                CASE WHEN priority = 2 THEN 'CRITICAL_RISK' ELSE 'HIGH_RISK' END AS risk_label
+            FROM account_signals
+            ORDER BY priority DESC, peak_cur_ratio DESC, latest_signal_at DESC
+            LIMIT {limit}
+        """).fetchdf()
+        return result.to_dict(orient="records")
+    except Exception:
+        logger.exception("Failed to load credit review accounts")
+        return []
 
 @st.cache_data(ttl=60)
 def load_mcc_breakdown(

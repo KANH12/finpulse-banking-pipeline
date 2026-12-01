@@ -33,6 +33,7 @@ from src.dashboard.queries import (
     load_risk_summary,
     load_risk_drivers,
     load_recent_high_risk,
+    load_credit_review_accounts,
     load_mcc_breakdown,
     load_daily_trend,
 )
@@ -545,39 +546,86 @@ with tab_biz:
                 st.plotly_chart(fig, width="stretch")
 
         with col_m2:
-            _label("Analyst Review Queue — Latest High/Critical Transactions")
-            st.caption("Start here: transactions are ordered by ingestion time. CUR and Subprime explain why each case was surfaced.")
-            hr_records = load_recent_high_risk(
+            _label("Credit Review Queue — High/Critical Accounts")
+            st.caption(
+                "One row per user-card account. Peak CUR and the Subprime signal explain why an account is prioritised; "
+                "this is a review queue, not a default decision."
+            )
+            account_records = load_credit_review_accounts(
                 limit=50, start_date=start_date, end_date=end_date
             )
-            if hr_records:
-                hr_df = pd.DataFrame(hr_records)
-                if "Amount" in hr_df.columns:
-                    hr_df["Amount"] = hr_df["Amount"].apply(lambda x: f"${x:,.2f}" if x else "$0")
-                if "cur_ratio" in hr_df.columns:
-                    hr_df["CUR"] = (hr_df["cur_ratio"].astype(float) * 100).round(1).astype(str) + "%"
-                    hr_df = hr_df.drop(columns=["cur_ratio"])
-
-                show = [c for c in [
-                    "transaction_timestamp", "Amount", "Merchant Name",
-                    "MCC", "risk_label", "CUR", "flag_subprime", "flag_high_velocity",
-                ] if c in hr_df.columns]
+            if account_records:
+                account_df = pd.DataFrame(account_records)
+                account_df["Peak CUR"] = (
+                    account_df["peak_cur_ratio"].astype(float) * 100
+                ).round(1).astype(str) + "%"
+                account_df = account_df.rename(
+                    columns={
+                        "user_id": "User ID",
+                        "card_index": "Card",
+                        "risk_label": "Risk level",
+                        "has_subprime_signal": "Subprime",
+                        "flagged_transactions": "Flagged transactions",
+                        "latest_signal_at": "Latest signal",
+                    }
+                )
+                show = [
+                    "User ID", "Card", "Risk level", "Peak CUR", "Subprime",
+                    "Flagged transactions", "Latest signal",
+                ]
 
                 st.dataframe(
-                    hr_df[show],
+                    account_df[show],
                     width="stretch",
                     height=380,
                     column_config={
-                        "transaction_timestamp": st.column_config.TextColumn("Timestamp", width="medium"),
-                        "risk_label":   st.column_config.TextColumn("Risk",    width="small"),
-                        "Amount":       st.column_config.TextColumn("Amount",  width="small"),
-                        "CUR":          st.column_config.TextColumn("CUR",     width="small"),
-                        "flag_subprime": st.column_config.CheckboxColumn("Subprime"),
-                        "flag_high_velocity": st.column_config.CheckboxColumn("High velocity"),
+                        "User ID": st.column_config.NumberColumn("User ID", format="%d"),
+                        "Card": st.column_config.NumberColumn("Card", format="%d"),
+                        "Risk level": st.column_config.TextColumn("Risk", width="small"),
+                        "Peak CUR": st.column_config.TextColumn("Peak CUR", width="small"),
+                        "Subprime": st.column_config.CheckboxColumn("Subprime"),
+                        "Flagged transactions": st.column_config.NumberColumn("Flagged txns", format="%,d"),
+                        "Latest signal": st.column_config.TextColumn("Latest signal", width="medium"),
                     },
                 )
-                st.caption(f"{len(hr_df):,} records — latest by ingestion time")
+                st.caption(f"{len(account_df):,} account(s), ordered by review priority and peak CUR")
             else:
-                st.caption("No high-risk transactions.")
+                st.caption("No accounts currently need High/Critical review.")
+
+        st.divider()
+        _label("Latest High/Critical Transactions")
+        st.caption(
+            "Transaction-level evidence for the account queue. The source fraud label is shown for reference only; "
+            "it is not an input to the FICO/CUR credit-review rules."
+        )
+        hr_records = load_recent_high_risk(limit=50, start_date=start_date, end_date=end_date)
+        if hr_records:
+            hr_df = pd.DataFrame(hr_records)
+            if "Amount" in hr_df.columns:
+                hr_df["Amount"] = hr_df["Amount"].apply(lambda x: f"${x:,.2f}" if x else "$0")
+            if "cur_ratio" in hr_df.columns:
+                hr_df["CUR"] = (hr_df["cur_ratio"].astype(float) * 100).round(1).astype(str) + "%"
+                hr_df = hr_df.drop(columns=["cur_ratio"])
+            hr_df = hr_df.rename(columns={"is_fraud": "Source fraud label"})
+            show = [c for c in [
+                "transaction_timestamp", "Amount", "Merchant Name", "MCC", "risk_label",
+                "CUR", "flag_subprime", "flag_high_velocity", "Source fraud label",
+            ] if c in hr_df.columns]
+            st.dataframe(
+                hr_df[show],
+                width="stretch",
+                height=300,
+                column_config={
+                    "transaction_timestamp": st.column_config.TextColumn("Timestamp", width="medium"),
+                    "risk_label": st.column_config.TextColumn("Risk", width="small"),
+                    "Amount": st.column_config.TextColumn("Amount", width="small"),
+                    "CUR": st.column_config.TextColumn("CUR", width="small"),
+                    "flag_subprime": st.column_config.CheckboxColumn("Subprime"),
+                    "flag_high_velocity": st.column_config.CheckboxColumn("High velocity"),
+                    "Source fraud label": st.column_config.TextColumn("Source fraud label", width="small"),
+                },
+            )
+        else:
+            st.caption("No high-risk transactions.")
 
     biz_screen()
