@@ -1,0 +1,38 @@
+FINPULSE V2 — ISOLATED REPLAY
+
+The v2 Lambda was deployed and its isolated/raw-source replays were verified on
+2026-12-08. See DEPLOYMENT_V2_20261208.txt for the validation snapshot. No legacy
+checkpoint was reset and no raw or legacy historical object was deleted.
+
+1. Keep current raw transaction, user and card Parquet objects unchanged. Do not
+   rerun setup_raw.py; new setup refuses overwrites.
+2. Stop the old writer before enabling a new writer. Use the orchestrator, which
+   acquires an S3 conditional lease and returns BUSY if another cycle owns it.
+   Direct stage calls bypass the lease. Local runs must finish within one hour.
+3. Defaults now use isolated processed paths:
+   S3_PREFIX_BRONZE=v2/bronze/
+   S3_PREFIX_SILVER=v2/silver/
+   S3_PREFIX_GOLD=v2/gold/
+   S3_PREFIX_QUARANTINE=v2/quarantine/
+   S3_PREFIX_STATE=v2/state/
+   S3_STATE_KEY=v2/state/state.json
+   Check environment/secrets for conflicting overrides. Never mix legacy Silver
+   or Gold into v2. Another replay needs ALL fresh processed prefixes + state key.
+4. Missing v2 state starts at source row zero. A populated timestamp checkpoint is
+   refused: previously skipped rows cannot be recovered from that cursor alone.
+5. Run pytest, build the Python 3.12 Lambda image, smoke-test the isolated namespace
+   and only then enable Scheduler. The helper tries Lambda concurrency=1; if the
+   account quota refuses reservation, the S3 lease still protects the namespace.
+6. One cycle: .venv\Scripts\python run_pipeline.py
+   Multiple: .venv\Scripts\python simulate_stream.py --batch-size 100 --max-batches 5
+   These commands WRITE the configured bucket. Check configuration first. Rerun
+   the orchestrator after a failure to resume its pending batch.
+7. Replay enough history before interpreting monthly spending. After completed
+   batches verify Bronze=Silver+Quarantine, source counts and Gold unique IDs.
+8. Deploy dashboard with the same v2 configuration/requirements. Empty v2 before
+   replay is expected; do not interpret it as no risk.
+9. Preserve old prefixes for comparison; their labels are not v2 results.
+
+Limits: full-rebuild Gold with non-atomic multi-object publication; no production
+stress test, new Linux image build, default-prediction evaluation or real payment
+authorization is claimed. This is historical micro-batch replay, not a live stream.

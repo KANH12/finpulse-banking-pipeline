@@ -1,0 +1,53 @@
+FINPULSE — KỊCH BẢN DEMO KHOẢNG 5 PHÚT
+
+0:00–0:30 — Phạm vi
+"Em xây dựng pipeline kiểm soát chất lượng dữ liệu và hỗ trợ ưu tiên xem xét
+rủi ro tín dụng theo luật. Dữ liệu IBM là dữ liệu tổng hợp, được replay theo
+micro-batch. CUR trong đồ án là chi tiêu tháng trên hạn mức, không phải dư nợ
+thực; em không kết luận khách hàng sẽ vỡ nợ hay tự động quyết định cấp tín dụng."
+
+0:30–1:30 — Pipeline Health, chọn IBM historical replay
+Chỉ vào Bronze, Silver và Quarantine thực tế. Mốc kiểm chứng: 3.000 = 2.624 + 376,
+gap bằng 0, không còn batch pending. Số live có thể tăng do Scheduler đang chạy.
+Giải thích INVALID_AMOUNT là chính sách dữ liệu chi tiêu dương của prototype;
+số âm không phải luôn là lỗi ngân hàng. SOURCE_TRANSACTION_ERROR giữ các giao
+dịch mà nguồn báo lỗi, ví dụ Insufficient Balance, ngoài tổng chi tiêu hợp lệ.
+Mở filter một mã lỗi, chỉ source batch và bản ghi gốc để minh họa truy vết.
+
+1:30–2:15 — Risk Dashboard, vẫn ở IBM historical replay
+Giải thích vì sao số Credit transactions thấp hơn Silver: Debit/Prepaid vẫn
+được tiếp nhận nhưng không áp dụng rule tín dụng. Tách flagged transactions,
+flagged value và review accounts; tiền giao dịch không phải tổn thất hay dư nợ.
+Đọc latest proxy và peak lịch sử; tài khoản lấy trạng thái ở sự kiện mới nhất
+trong cửa sổ chọn, không lấy nhãn nặng nhất trong cả lịch sử làm trạng thái hiện tại.
+
+2:15–3:30 — Chọn Controlled rule demo
+Đọc rõ banner: 10 giao dịch được cố ý dựng để kiểm tra luật, không phải kết quả
+quan sát trên danh mục hay bằng chứng dự báo nợ xấu.
+Pipeline: 10 Bronze, 7 Silver, 3 Quarantine. Risk: 6 giao dịch Credit, 3 flagged,
+1 Critical, 2 review accounts; Debit không xuất hiện trong phân tích tín dụng.
+Fixture định nghĩa User 3: FICO 600, hạn mức $100, chi tiêu $90 => Critical.
+User 2: FICO 750, hạn mức $100, chi tiêu $90 => High.
+User 1: FICO 600, chi tiêu $20 => Subprime.
+User 0 có $20 rồi $70 trong tháng 1 => proxy 90%; giao dịch tháng 2 là $20
+=> proxy 20%. Vì trạng thái mới nhất đã Normal, User 0 không còn ở account queue
+khi chọn cả hai tháng; peak lịch sử vẫn có thể cao.
+
+3:30–4:15 — Thời gian và cách giải thích
+Chuyển Transaction date sang Ingestion date. Một trục mô tả thời gian lịch sử
+của giao dịch, trục kia mô tả thời điểm pipeline tiếp nhận dữ liệu replay.
+Ngưỡng 85% là ngưỡng vận hành của đồ án, chưa được hiệu chuẩn tối ưu.
+Batch activity chỉ là đếm theo batch, không phải velocity theo cửa sổ thời gian.
+
+4:15–5:00 — Khả năng phục hồi và giới hạn
+Nêu bằng chứng kiểm thử AWS: chèn lỗi sau DQ, cursor chưa commit; lần sau tiếp
+tục batch cũ mà không thêm Silver hoặc cộng chi tiêu hai lần. Khi lease đang
+bị giữ, lượt chạy khác nhận BUSY trước khi xử lý. Không cố ý làm hỏng bản live
+trong buổi báo cáo; dùng kết quả kiểm thử đã lưu để minh họa.
+Kết thúc bằng giới hạn: thiếu thanh toán/dư nợ thật và nhãn default; Gold còn
+full rebuild, cần benchmark trước khi xử lý toàn bộ hơn 24 triệu dòng.
+
+Câu chốt với cô:
+"Đóng góp của em là tính đúng của xử lý dữ liệu, kiểm soát lỗi, truy vết, phục hồi
+và dashboard giải thích được các tín hiệu. Chất lượng dự báo vỡ nợ chưa nằm
+trong các kết quả mà bộ dữ liệu và thực nghiệm này có thể chứng minh."

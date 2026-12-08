@@ -36,7 +36,8 @@ def upload_parquet(df: pl.DataFrame, s3_key: str) -> None:
     df.write_parquet(buf, compression="snappy")
     buf.seek(0)
     size_mb = buf.getbuffer().nbytes / 1024 / 1024
-    client.put_object(Bucket=S3_BUCKET, Key=s3_key, Body=buf.read())
+    # Raw files are immutable once a replay starts. Refuse accidental overwrite.
+    client.put_object(Bucket=S3_BUCKET, Key=s3_key, Body=buf.read(), IfNoneMatch="*")
     print(f"Uploaded {s3_key} ({size_mb:.1f} MB, {len(df):,} rows)")
 
 
@@ -93,12 +94,13 @@ def process_cards() -> None:
 
 def init_state() -> None:
     print("Initializing state.json...")
-    state = '{"last_timestamp": null, "total_processed": 0, "last_run": null}'
+    state = '{"version": 2, "last_source_row": -1, "last_timestamp": null, "total_processed": 0, "last_run": null, "pending": null}'
     client.put_object(
         Bucket=S3_BUCKET,
-        Key="state/state.json",
+        Key=os.getenv("S3_STATE_KEY", "v2/state/state.json"),
         Body=state.encode("utf-8"),
         ContentType="application/json",
+        IfNoneMatch="*",
     )
     print("state/state.json initialized")
 

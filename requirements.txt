@@ -1,24 +1,14 @@
-# Core data processing
-polars==0.20.31
-pyarrow==14.0.2
-duckdb==0.10.3
-numpy==1.26.4
-
-# Data validation
-pydantic>=2.5.0
-pydantic-settings>=2.0.0
-
-# AWS
-boto3>=1.34.0
-
-# Dashboard
-streamlit==1.37.1
-plotly==5.23.0
-pandas==2.2.2
-
-# Utilities
-python-dotenv>=1.0.0
-tqdm>=4.66.0
-
-# Testing
-pytest>=8.0.0
+# Versions verified by the local regression suite on Python 3.11.
+polars==2.0.0
+pyarrow==26.0.0
+duckdb==1.5.6
+numpy==2.4.6
+pydantic==2.14.1
+pydantic-settings==2.16.0
+boto3==1.43.114
+streamlit==1.66.0
+plotly==7.1.0
+pandas==3.0.6
+python-dotenv==1.2.4
+tqdm==4.70.1
+pytest==9.1.1

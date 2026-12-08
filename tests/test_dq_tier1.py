@@ -17,6 +17,9 @@ class _LocalConnection:
             return self
         return self._con.execute(query, *args, **kwargs)
 
+    def close(self):
+        self._con.close()
+
     def register(self, *args, **kwargs):
         return self._con.register(*args, **kwargs)
 
@@ -41,7 +44,7 @@ def test_tier1_routes_null_and_negative_transactions_to_quarantine(monkeypatch):
     monkeypatch.setattr(
         dq_tier1,
         "_load_gold_transaction_ids",
-        lambda connection: connection.execute(
+        lambda connection, *_args: connection.execute(
             "CREATE VIEW gold_txn AS SELECT NULL::VARCHAR AS transaction_id WHERE false"
         ),
     )
@@ -74,7 +77,7 @@ def test_tier1_blocks_transaction_already_in_gold(monkeypatch):
     monkeypatch.setattr(
         dq_tier1,
         "_load_gold_transaction_ids",
-        lambda connection: connection.execute(
+        lambda connection, *_args: connection.execute(
             f"CREATE VIEW gold_txn AS SELECT '{transaction_id}' AS transaction_id"
         ),
     )
@@ -83,3 +86,23 @@ def test_tier1_blocks_transaction_already_in_gold(monkeypatch):
 
     assert passed.height == 0
     assert failed["tier1_error_code"].to_list() == ["DUPLICATE_TRANSACTION"]
+
+
+def test_dedup_within_batch_preserves_distinct_source_rows(monkeypatch):
+    con = _LocalConnection()
+    monkeypatch.setattr(dq_tier1.duckdb,'connect',lambda:con)
+    monkeypatch.setattr(dq_tier1,'_load_gold_transaction_ids',lambda c,*a:c.execute('CREATE VIEW gold_txn AS SELECT NULL::VARCHAR AS transaction_id WHERE false'))
+    batch=pl.concat([_batch().head(1)]*3).with_columns(pl.Series('source_row_id',[1,1,2]))
+    passed,failed=dq_tier1.run_tier1(batch)
+    assert passed['source_row_id'].to_list()==[1,2]
+    assert failed.height==1
+
+
+def test_source_reported_failure_is_not_accepted_spend(monkeypatch):
+    con = _LocalConnection()
+    monkeypatch.setattr(dq_tier1.duckdb,'connect',lambda:con)
+    monkeypatch.setattr(dq_tier1,'_load_gold_transaction_ids',lambda c,*a:c.execute('CREATE VIEW gold_txn AS SELECT NULL::VARCHAR AS transaction_id WHERE false'))
+    batch=_batch().head(1).with_columns(pl.lit('Insufficient Balance').alias('errors'))
+    passed,failed=dq_tier1.run_tier1(batch)
+    assert passed.is_empty()
+    assert failed['tier1_error_code'].item()=='SOURCE_TRANSACTION_ERROR'

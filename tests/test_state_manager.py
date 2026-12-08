@@ -1,48 +1,39 @@
-import json
+import io,json
 from types import SimpleNamespace
+import pytest
+from src.producer import state_manager as sm
 
-from src.producer import state_manager
-
-
-class _NoSuchKey(Exception):
-    pass
-
-
-class _FakeClient:
+class Client:
     class exceptions:
-        NoSuchKey = _NoSuchKey
+        class NoSuchKey(Exception): pass
+    def __init__(self,state=None): self.state=state
+    def get_object(self,**kwargs):
+        if self.state is None: raise self.exceptions.NoSuchKey()
+        return {'Body':io.BytesIO(json.dumps(self.state).encode())}
+    def put_object(self,**kwargs): self.state=json.loads(kwargs['Body'])
 
-    def __init__(self, state=None):
-        self.state = state
-        self.put_calls = []
+def client(monkeypatch,state=None):
+    c=Client(state)
+    monkeypatch.setattr(sm,'get_s3_client',lambda:c)
+    monkeypatch.setattr(sm,'get_settings',lambda:SimpleNamespace(s3_bucket='bucket',s3_state_key='v2/state.json'))
+    return c
 
-    def get_object(self, **_kwargs):
-        if self.state is None:
-            raise _NoSuchKey()
-        return {"Body": self}
+def test_fresh_state(monkeypatch):
+    client(monkeypatch)
+    assert sm.load_state()==sm.fresh_state()
 
-    def read(self):
-        return json.dumps(self.state).encode("utf-8")
+def test_refuses_nonempty_legacy_checkpoint(monkeypatch):
+    client(monkeypatch,{'last_timestamp':'2024-01-01','total_processed':10})
+    with pytest.raises(RuntimeError,match='Legacy'): sm.load_state()
 
-    def put_object(self, **kwargs):
-        self.put_calls.append(kwargs)
-
-
-def test_load_state_initializes_defaults_when_object_does_not_exist(monkeypatch):
-    monkeypatch.setattr(state_manager, "get_settings", lambda: SimpleNamespace(s3_bucket="bucket", s3_state_key="state/state.json"))
-    monkeypatch.setattr(state_manager, "get_s3_client", lambda: _FakeClient())
-
-    assert state_manager.load_state() == {"last_timestamp": None, "total_processed": 0, "last_run": None}
-
-
-def test_save_state_persists_cursor_and_total(monkeypatch):
-    client = _FakeClient()
-    monkeypatch.setattr(state_manager, "get_settings", lambda: SimpleNamespace(s3_bucket="bucket", s3_state_key="state/state.json"))
-    monkeypatch.setattr(state_manager, "get_s3_client", lambda: client)
-
-    state_manager.save_state("2024-01-01T00:00:00+00:00", 42)
-
-    assert len(client.put_calls) == 1
-    payload = json.loads(client.put_calls[0]["Body"])
-    assert payload["last_timestamp"] == "2024-01-01T00:00:00+00:00"
-    assert payload["total_processed"] == 42
+def test_stage_does_not_commit_and_commit_requires_dq(monkeypatch):
+    c=client(monkeypatch)
+    pending={'bronze_key':'bronze/a.parquet','last_source_row':2,'last_timestamp':'2024-01-01','rows_ingested':3,'phase':'INGESTED'}
+    sm.stage_batch(sm.fresh_state(),pending)
+    assert c.state['last_source_row']==-1
+    with pytest.raises(RuntimeError): sm.commit_batch('bronze/a.parquet')
+    sm.mark_dq_complete({'status':'OK'})
+    sm.commit_batch('bronze/a.parquet')
+    assert c.state['pending'] is None
+    assert c.state['last_source_row']==2
+    assert c.state['total_processed']==3

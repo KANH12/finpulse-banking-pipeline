@@ -1,323 +1,166 @@
+"""Dashboard reads: empty storage is valid; failed reads raise, never look healthy."""
 import json
-import logging
 from datetime import date
-
 import duckdb
 import streamlit as st
 from src.config.settings import get_settings
 from src.config.aws_client import configure_duckdb_s3
+from src.config.storage import object_paths, sql_files
+from src.producer.state_manager import load_state
 
+def _settings(namespace=None):
+    settings=get_settings()
+    if namespace is None:
+        return settings
+    if namespace != 'validation-20261208/':
+        raise ValueError('Unknown dashboard dataset')
+    overrides={'s3_prefix_'+k:namespace+k+'/' for k in ['bronze','silver','gold','quarantine','state']}
+    overrides['s3_state_key']=namespace+'state/state.json'
+    return settings.model_copy(update=overrides)
 
-logger = logging.getLogger(__name__)
-
-
-def _get_con() -> duckdb.DuckDBPyConnection:
+def _get_con():
     con = duckdb.connect()
-    configure_duckdb_s3(con)
-    return con
+    try:
+        configure_duckdb_s3(con)
+        con.execute("SET TimeZone='UTC'")
+        return con
+    except Exception:
+        con.close()
+        raise
 
+def _frame(query, params=None):
+    con = _get_con()
+    try:
+        return con.execute(query, params or []).fetchdf()
+    finally:
+        con.close()
 
-def _gold_fact_path() -> str:
-    settings = get_settings()
-    return (
-        f"s3://{settings.s3_bucket}/{settings.s3_prefix_gold}"
-        "year=*/month=*/fact_transactions.parquet"
-    )
+def _gold_fact_path(namespace=None):
+    s = _settings(namespace)
+    return [p for p in object_paths(s.s3_prefix_gold, '.parquet') if p.endswith('/fact_transactions.parquet')]
 
+def _basis_column(basis):
+    if basis not in ('ingestion', 'event'):
+        raise ValueError('Unknown date basis')
+    return 'ingestion_timestamp' if basis == 'ingestion' else 'transaction_timestamp'
 
-def _ingestion_window_clause(start_date: date | None, end_date: date | None) -> str:
-    """Return a Gold predicate for an operational ingestion-date filter."""
-    predicates = []
+def _ingestion_window_clause(start_date, end_date, basis='ingestion'):
+    column = _basis_column(basis)
+    predicates = ["card_type = 'Credit'", "rule_version = 'credit-proxy-v2'"]
     if start_date:
-        predicates.append(
-            f"CAST(ingestion_timestamp AS DATE) >= DATE '{start_date.isoformat()}'"
-        )
+        predicates.append(f"CAST({column} AS DATE) >= DATE '{start_date.isoformat()}'")
     if end_date:
-        predicates.append(
-            f"CAST(ingestion_timestamp AS DATE) <= DATE '{end_date.isoformat()}'"
-        )
-    return f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        predicates.append(f"CAST({column} AS DATE) <= DATE '{end_date.isoformat()}'")
+    if start_date and end_date and start_date > end_date:
+        raise ValueError('Start date is after end date')
+    return 'WHERE ' + ' AND '.join(predicates)
 
-
-def _count_query(con: duckdb.DuckDBPyConnection, query: str) -> int:
-    """Run a scalar count query and safely handle an empty result."""
-    row = con.execute(query).fetchone()
-    return int(row[0]) if row is not None else 0
-
+def _gold(sql, start_date=None, end_date=None, basis='ingestion', namespace=None):
+    paths = _gold_fact_path(namespace)
+    if not paths:
+        return []
+    where = _ingestion_window_clause(start_date, end_date, basis)
+    return _frame(sql.format(source=f'read_parquet({sql_files(paths)}, union_by_name=true)', where=where)).to_dict(orient='records')
 
 @st.cache_data(ttl=60)
-def load_ingestion_date_bounds() -> tuple[date | None, date | None]:
-    """Return the operational date range currently present in Gold."""
-    con = _get_con()
-    try:
-        row = con.execute(f"""
-            SELECT
-                CAST(MIN(ingestion_timestamp) AS DATE),
-                CAST(MAX(ingestion_timestamp) AS DATE)
-            FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
-        """).fetchone()
-        return (row[0], row[1]) if row is not None else (None, None)
-    except Exception:
-        logger.exception("Failed to load ingestion date bounds")
+def load_ingestion_date_bounds(basis='ingestion', namespace=None):
+    column = _basis_column(basis)
+    rows = _gold(f'SELECT CAST(MIN({column}) AS DATE) AS first, CAST(MAX({column}) AS DATE) AS last FROM {{source}} {{where}}',namespace=namespace)
+    if not rows:
         return None, None
+    import pandas as pd
+    return tuple(None if pd.isna(rows[0][k]) else pd.Timestamp(rows[0][k]).date() for k in ('first','last'))
 
-
-@st.cache_data(ttl=60)
-def load_pipeline_health() -> dict:
-    settings = get_settings()
-    con = _get_con()
-    try:
-        bronze = _count_query(con, f"""
-            SELECT COUNT(*) AS total
-            FROM read_parquet('s3://{settings.s3_bucket}/{settings.s3_prefix_bronze}*.parquet')
-        """)
-        silver = _count_query(con, f"""
-            SELECT COUNT(*) AS total
-            FROM read_parquet('s3://{settings.s3_bucket}/{settings.s3_prefix_silver}*.parquet')
-        """)
-        return {"bronze_total": bronze, "silver_total": silver, "health_score": round(silver / bronze * 100, 1) if bronze else 0}
-    except Exception:
-        logger.exception("Failed to load pipeline health metrics")
-        return {"bronze_total": 0, "silver_total": 0, "health_score": 0}
-
+def _count(paths, json_input=False):
+    if not paths:
+        return 0
+    reader = 'read_json_auto' if json_input else 'read_parquet'
+    return int(_frame(f'SELECT COUNT(*) AS n FROM {reader}({sql_files(paths)}, union_by_name=true)').iloc[0]['n'])
 
 @st.cache_data(ttl=60)
-def load_error_breakdown() -> list[dict]:
-    settings = get_settings()
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            SELECT
-                COALESCE(error_code, 'UNKNOWN') AS error_code,
-                COUNT(*) AS count
-            FROM read_json_auto('s3://{settings.s3_bucket}/{settings.s3_prefix_quarantine}**/*.json')
-            GROUP BY 1
-            ORDER BY 2 DESC
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        logger.exception("Failed to load quarantine error breakdown")
+def load_pipeline_health(namespace=None):
+    s = _settings(namespace)
+    bronze = _count(object_paths(s.s3_prefix_bronze, '.parquet'))
+    silver = _count(object_paths(s.s3_prefix_silver, '.parquet'))
+    quarantine = _count(object_paths(s.s3_prefix_quarantine, '.json'), True)
+    state = load_state(s.s3_state_key)
+    gap = bronze - silver - quarantine
+    return dict(bronze_total=bronze, silver_total=silver, quarantine_total=quarantine,
+        reconciliation_gap=gap, health_score=round(silver/bronze*100,1) if bronze else 0,
+        last_success=state.get('last_run'), pending_batch=(state.get('pending') or {}).get('batch_id'))
+
+@st.cache_data(ttl=60)
+def load_error_breakdown(namespace=None):
+    paths = object_paths(_settings(namespace).s3_prefix_quarantine, '.json')
+    if not paths:
         return []
-
+    return _frame(f"SELECT COALESCE(error_code,'UNKNOWN') AS error_code, COUNT(*) AS count FROM read_json_auto({sql_files(paths)}, union_by_name=true) GROUP BY 1 ORDER BY 2 DESC").to_dict(orient='records')
 
 @st.cache_data(ttl=60)
-def load_quarantine_records(limit: int = 200, filter_error: str | None = None) -> list[dict]:
-    """
-    Load quarantine records and flatten nested 'record' field for display.
-    Each row returned has: error_code, error_description, quarantine_timestamp,
-    source_bronze_key, plus all transaction fields from record.*.
-    """
-    settings = get_settings()
-    con = _get_con()
-
-    ERROR_DESCRIPTIONS = {
-        "NULL_CRITICAL_FIELD":      "Missing required field (User / Card / Amount is null)",
-        "INVALID_AMOUNT":           "Amount is zero or negative — invalid transaction value",
-        "FUTURE_TIMESTAMP":         "Transaction timestamp is in the future — clock skew or bad data",
-        "DUPLICATE_TRANSACTION":    "Duplicate detected — same transaction already exists in Gold",
-        "EXCEEDS_CREDIT_LIMIT":     "Transaction amount exceeds card credit limit",
-    }
-
-    try:
-        where_clause = f"WHERE error_code = '{filter_error}'" if filter_error else ""
-        raw = con.execute(f"""
-            SELECT
-                error_code,
-                quarantine_timestamp,
-                source_bronze_key,
-                to_json(record) AS record_json
-            FROM read_json_auto('s3://{settings.s3_bucket}/{settings.s3_prefix_quarantine}**/*.json')
-            {where_clause}
-            ORDER BY quarantine_timestamp DESC
-            LIMIT {limit}
-        """).fetchall()
-
-        rows = []
-        for error_code, quarantine_timestamp, source_bronze_key, record_json in raw:
-            try:
-                rec = json.loads(record_json) if record_json else {}
-            except (TypeError, json.JSONDecodeError):
-                rec = {}
-            row = {
-                "error_code":        error_code,
-                "error_description": ERROR_DESCRIPTIONS.get(error_code, "Unknown error"),
-                "quarantine_time":   quarantine_timestamp,
-                "source_batch":      str(source_bronze_key).split("/")[-1],
-            }
-            if isinstance(rec, dict):
-                row.update(rec)
-            rows.append(row)
-        return rows
-    except Exception:
-        logger.exception("Failed to load quarantine records")
+def load_quarantine_records(limit=200, filter_error=None, namespace=None):
+    paths = object_paths(_settings(namespace).s3_prefix_quarantine, '.json')
+    if not paths:
         return []
-
-
-@st.cache_data(ttl=60)
-def load_risk_summary(
-    start_date: date | None = None, end_date: date | None = None
-) -> list[dict]:
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            SELECT
-                risk_label,
-                COUNT(*) AS count,
-                SUM(Amount) AS total_amount
-            FROM read_parquet('{_gold_fact_path()}',
-                              hive_partitioning=true)
-            {_ingestion_window_clause(start_date, end_date)}
-            GROUP BY risk_label
-            ORDER BY count DESC
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        return []
-@st.cache_data(ttl=60)
-def load_risk_drivers(
-    start_date: date | None = None, end_date: date | None = None
-) -> dict:
-    """Return the signals that explain the current review queue."""
-    con = _get_con()
-    try:
-        return con.execute(f"""
-            SELECT
-                COUNT(*) FILTER (
-                    WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
-                ) AS review_queue,
-                COALESCE(SUM(Amount) FILTER (
-                    WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
-                ), 0) AS review_exposure,
-                COUNT(*) FILTER (WHERE flag_high_cur) AS high_cur_count,
-                COUNT(*) FILTER (WHERE flag_subprime) AS subprime_count,
-                COUNT(*) FILTER (
-                    WHERE flag_high_cur AND flag_subprime
-                ) AS dual_factor_count,
-                COUNT(*) FILTER (WHERE flag_high_velocity) AS velocity_signal_count
-            FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
-            {_ingestion_window_clause(start_date, end_date)}
-        """).fetchdf().iloc[0].to_dict()
-    except Exception:
-        logger.exception("Failed to load risk driver summary")
-        return {}
-
+    where = 'WHERE error_code = ?' if filter_error else ''
+    params = [filter_error, int(limit)] if filter_error else [int(limit)]
+    rows = _frame(f"SELECT error_code, quarantine_timestamp, source_bronze_key, to_json(record) AS record_json FROM read_json_auto({sql_files(paths)}, union_by_name=true) {where} ORDER BY quarantine_timestamp DESC LIMIT ?",params)
+    result=[]
+    for row in rows.to_dict(orient='records'):
+        rec=json.loads(row.pop('record_json'))
+        result.append({**rec, 'error_code':row['error_code'],
+            'error_description':row['error_code'].replace('_',' ').capitalize(),
+            'quarantine_time':row['quarantine_timestamp'], 'source_batch':row['source_bronze_key'].split('/')[-1]})
+    return result
 
 @st.cache_data(ttl=60)
-def load_recent_high_risk(
-    limit: int = 50, start_date: date | None = None, end_date: date | None = None
-) -> list[dict]:
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            SELECT
-                transaction_id,
-                transaction_timestamp,
-                ingestion_timestamp,
-                Amount,
-                "Merchant Name",
-                MCC,
-                risk_label,
-                cur_ratio,
-                flag_subprime,
-                flag_high_velocity,
-                is_fraud
-            FROM read_parquet('{_gold_fact_path()}',
-                              hive_partitioning=true)
-            WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
-            {"AND " + _ingestion_window_clause(start_date, end_date).removeprefix("WHERE ") if start_date or end_date else ""}
-            ORDER BY ingestion_timestamp DESC
-            LIMIT {limit}
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        return []
-@st.cache_data(ttl=60)
-def load_credit_review_accounts(
-    limit: int = 50, start_date: date | None = None, end_date: date | None = None
-) -> list[dict]:
-    """Return one prioritised record per user-card account needing review.
+def load_risk_summary(start_date=None,end_date=None,basis='ingestion', namespace=None):
+    return _gold('SELECT risk_label, COUNT(*) AS count, SUM(Amount) AS total_amount FROM {source} {where} GROUP BY 1 ORDER BY 2 DESC',start_date,end_date,basis,namespace)
 
-    This is intentionally an account-review view, not a default prediction:
-    the most severe observed transaction signal determines its priority.
-    """
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            WITH account_signals AS (
-                SELECT
-                    "User" AS user_id,
-                    "Card" AS card_index,
-                    MAX(cur_ratio) AS peak_cur_ratio,
-                    BOOL_OR(flag_subprime) AS has_subprime_signal,
-                    COUNT(*) AS flagged_transactions,
-                    MAX(ingestion_timestamp) AS latest_signal_at,
-                    MAX(transaction_timestamp) AS latest_transaction_at,
-                    MAX(CASE WHEN risk_label = 'CRITICAL_RISK' THEN 2 ELSE 1 END) AS priority
-                FROM read_parquet('{_gold_fact_path()}', hive_partitioning=true)
-                WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')
-                {"AND " + _ingestion_window_clause(start_date, end_date).removeprefix("WHERE ") if start_date or end_date else ""}
-                GROUP BY 1, 2
-            )
-            SELECT
-                user_id,
-                card_index,
-                peak_cur_ratio,
-                has_subprime_signal,
-                flagged_transactions,
-                latest_signal_at,
-                latest_transaction_at,
-                CASE WHEN priority = 2 THEN 'CRITICAL_RISK' ELSE 'HIGH_RISK' END AS risk_label
-            FROM account_signals
-            ORDER BY priority DESC, peak_cur_ratio DESC, latest_signal_at DESC
-            LIMIT {limit}
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        logger.exception("Failed to load credit review accounts")
-        return []
+_ACCOUNT_CTE = """WITH scoped AS (SELECT * FROM {source} {where}), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY "User", "Card" ORDER BY transaction_timestamp DESC, source_row_id DESC) AS rn,
+        MAX(cur_ratio) OVER (PARTITION BY "User", "Card") AS peak_cur_ratio,
+        SUM(CASE WHEN risk_label IN ('HIGH_RISK','CRITICAL_RISK') THEN 1 ELSE 0 END) OVER (PARTITION BY "User", "Card") AS flagged_transactions
+    FROM scoped)
+"""
 
 @st.cache_data(ttl=60)
-def load_mcc_breakdown(
-    start_date: date | None = None, end_date: date | None = None
-) -> list[dict]:
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            SELECT
-                MCC,
-                COUNT(*) AS txn_count,
-                SUM(Amount) AS total_amount,
-                AVG(cur_ratio) AS avg_cur
-            FROM read_parquet('{_gold_fact_path()}',
-                              hive_partitioning=true)
-            {_ingestion_window_clause(start_date, end_date)}
-            GROUP BY MCC
-            ORDER BY txn_count DESC
-            LIMIT 20
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        return []
-
+def load_risk_drivers(start_date=None,end_date=None,basis='ingestion', namespace=None):
+    rows = _gold(_ACCOUNT_CTE + """SELECT COUNT(*) AS credit_transactions,
+      COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS review_queue,
+      COALESCE(SUM(Amount) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')),0) AS review_exposure,
+      COUNT(*) FILTER (WHERE rn=1 AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS review_accounts,
+      COUNT(*) FILTER (WHERE flag_high_cur) AS high_cur_count,
+      COUNT(*) FILTER (WHERE flag_subprime) AS subprime_count,
+      COUNT(*) FILTER (WHERE flag_high_cur AND flag_subprime) AS dual_factor_count,
+      COUNT(*) FILTER (WHERE flag_high_velocity) AS velocity_signal_count FROM ranked""",start_date,end_date,basis,namespace)
+    return rows[0] if rows else {}
 
 @st.cache_data(ttl=60)
-def load_daily_trend(
-    start_date: date | None = None, end_date: date | None = None
-) -> list[dict]:
-    con = _get_con()
-    try:
-        result = con.execute(f"""
-            SELECT
-                DATE_TRUNC('day', CAST(ingestion_timestamp AS TIMESTAMPTZ)) AS day,
-                COUNT(*) AS txn_count,
-                SUM(Amount) AS total_amount,
-                COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK', 'CRITICAL_RISK')) AS risk_count
-            FROM read_parquet('{_gold_fact_path()}',
-                              hive_partitioning=true)
-            {_ingestion_window_clause(start_date, end_date)}
-            GROUP BY 1
-            ORDER BY 1
-        """).fetchdf()
-        return result.to_dict(orient="records")
-    except Exception:
-        return []
+def load_credit_review_accounts(limit=50,start_date=None,end_date=None,basis='ingestion', namespace=None):
+    return _gold(_ACCOUNT_CTE + f"""SELECT "User" AS user_id, "Card" AS card_index,
+        risk_label, peak_cur_ratio, cur_ratio AS latest_cur_ratio, flag_subprime AS has_subprime_signal,
+        flagged_transactions, ingestion_timestamp AS latest_signal_at, transaction_timestamp AS latest_transaction_at,
+        year(transaction_timestamp) AS signal_year, month(transaction_timestamp) AS signal_month,
+        fico_score, credit_limit, card_type
+        FROM ranked WHERE rn=1 AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')
+        ORDER BY CASE WHEN risk_label='CRITICAL_RISK' THEN 0 ELSE 1 END, cur_ratio DESC LIMIT {int(limit)}""", start_date,end_date,basis,namespace)
+
+@st.cache_data(ttl=60)
+def load_recent_high_risk(limit=50,start_date=None,end_date=None,basis='ingestion', namespace=None):
+    return _gold(f"""SELECT transaction_id, transaction_timestamp, ingestion_timestamp,
+        Amount, CAST("Merchant Name" AS VARCHAR) AS "Merchant Name", CAST(MCC AS VARCHAR) AS MCC,
+        risk_label, cur_ratio, flag_subprime, flag_high_velocity, is_fraud, "User", "Card"
+        FROM {{source}} {{where}} AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')
+        ORDER BY ingestion_timestamp DESC, source_row_id DESC LIMIT {int(limit)}""",start_date,end_date,basis,namespace)
+
+@st.cache_data(ttl=60)
+def load_mcc_breakdown(start_date=None,end_date=None,basis='ingestion', namespace=None):
+    return _gold('SELECT CAST(MCC AS VARCHAR) AS MCC, COUNT(*) AS txn_count, SUM(Amount) AS total_amount, AVG(cur_ratio) AS avg_cur FROM {source} {where} GROUP BY 1 ORDER BY total_amount DESC LIMIT 20',start_date,end_date,basis,namespace)
+
+@st.cache_data(ttl=60)
+def load_daily_trend(start_date=None,end_date=None,basis='ingestion', namespace=None):
+    column = _basis_column(basis)
+    return _gold(f"""SELECT DATE_TRUNC('day', CAST({column} AS TIMESTAMPTZ)) AS day,
+        COUNT(*) AS txn_count, SUM(Amount) AS total_amount,
+        COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS risk_count
+        FROM {{source}} {{where}} GROUP BY 1 ORDER BY 1""",start_date,end_date,basis,namespace)

@@ -1,0 +1,30 @@
+FINPULSE V2 — PHẠM VI BÁO CÁO ĐÃ HIỆU CHỈNH
+
+Tên đề xuất: Xây dựng hệ thống xử lý dữ liệu giao dịch thẻ tích hợp kiểm soát
+chất lượng dữ liệu và hỗ trợ cảnh báo rủi ro tín dụng theo luật.
+
+Đóng góp: pipeline micro-batch với cách ly lỗi, truy vết nguồn, phục hồi batch,
+rule thẻ Credit và dashboard đối soát/ưu tiên tài khoản cần xem xét.
+
+- Dữ liệu IBM là dữ liệu tổng hợp, replay từ Parquet lịch sử bất biến.
+- Chỉ Credit áp dụng rule FICO/proxy. Debit/Prepaid là NOT_APPLICABLE.
+- CUR proxy = chi tiêu dương hợp lệ trong tháng lịch / hạn mức; không phải dư nợ.
+  Thiếu số dư đầu kỳ, thanh toán, dư nợ chuyển kỳ và chu kỳ sao kê thực tế.
+- 85% là ngưỡng vận hành được chọn; chưa chứng minh tối ưu. Có thể nghiên cứu
+  độ nhạy 80/85/90 sau này, nhưng không gọi là ngưỡng bắt buộc của Basel/CFPB.
+- FICO/proxy xác định ưu tiên xem xét, không dự báo xác suất vỡ nợ.
+- Quarantine loại khỏi phân tích và giữ bằng chứng, không chặn thanh toán tại POS.
+- Trình diễn đối soát và retry đã kiểm tra; không khẳng định tuyệt đối Zero Data
+  Loss hoặc Exactly Once dưới mọi lỗi đồng thời.
+- Lịch mặc định hai giờ là demo, không phải SLA thời gian thực.
+- Amounts Owed là cả nhóm yếu tố khoảng 30% FICO, không chỉ CUR riêng lẻ.
+- Chưa có bằng chứng dự báo nợ xấu sớm 2–3 tuần; tín hiệu không chứng minh chắc
+  chắn khách hàng mất khả năng thanh toán.
+- BCBS là cơ sở động cơ giám sát, không chứng nhận tuân thủ cho prototype.
+
+Các DOCX/PPTX cũ CHƯA được viết lại. Đối chiếu từng bản với checklist này trước
+khi trình bày, đặc biệt kết luận, thuật ngữ, trích dẫn và số liệu đánh giá.
+
+Demo cần có: Normal/Subprime/High/Critical, Debit bị loại khỏi cảnh báo tín dụng,
+thiếu profile được cách ly, timestamp trùng qua nhiều batch, batch qua tháng,
+Gold lỗi rồi retry không nhân đôi Silver, và đối soát Bronze/Silver/Quarantine.

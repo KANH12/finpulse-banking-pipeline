@@ -6,4 +6,5 @@ data/
 docs/
 tests/
 .env
+work/
 *.pyc

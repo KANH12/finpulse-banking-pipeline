@@ -7,6 +7,12 @@ settings = get_settings()
 
 def attach_detection_flags(df: pl.DataFrame) -> pl.DataFrame:
     ingestion_ts = datetime.now(timezone.utc).isoformat()
+    timestamp = pl.col("transaction_timestamp")
+    if df.schema["transaction_timestamp"].time_zone:
+        timestamp = timestamp.dt.convert_time_zone("UTC")
+    else:
+        timestamp = timestamp.dt.replace_time_zone("UTC")
+    df = df.with_columns(timestamp)
 
     df = df.with_columns([
         pl.lit(ingestion_ts).alias("ingestion_timestamp"),
@@ -24,12 +30,13 @@ def attach_detection_flags(df: pl.DataFrame) -> pl.DataFrame:
             pl.col("User").is_null()
             | pl.col("Card").is_null()
             | pl.col("Amount").is_null()
+            | pl.col("transaction_timestamp").is_null()
         ).alias("flag_null_field")
     )
 
     # BR-T1-02: Amount must be positive
     df = df.with_columns(
-        (pl.col("Amount") <= 0).alias("flag_negative_amount")
+        ((pl.col("Amount") <= 0) | ~pl.col("Amount").is_finite()).fill_null(False).alias("flag_negative_amount")
     )
 
     # BR-T1-03: Events from the future are invalid source records.
@@ -42,14 +49,15 @@ def attach_detection_flags(df: pl.DataFrame) -> pl.DataFrame:
 
     # BR-RK-02: flag a card with excessive activity inside the replayed batch.
     velocity_cards = (
-        df.group_by("Card")
+        df.group_by(["User", "Card"])
         .agg(pl.len().alias("transaction_count"))
         .filter(pl.col("transaction_count") > settings.velocity_max_txn_per_window)
-        .select("Card")
-        .to_series()
-        .to_list()
+        .select(["User", "Card"])
     )
-    df = df.with_columns(pl.col("Card").is_in(velocity_cards).alias("flag_high_velocity"))
+    active = set(velocity_cards.iter_rows())
+    df = df.with_columns(pl.Series("flag_high_velocity", [
+        (row["User"], row["Card"]) in active for row in df.iter_rows(named=True)
+    ]))
 
     # BR-RK-01: FICO subprime pre-flag (if dim data is already present)
     if "FICO Score" in df.columns:

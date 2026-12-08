@@ -1,152 +1,92 @@
+"""Credit-only, calendar-month accepted-spend proxy; not a balance or PD model."""
+import math
 import duckdb
 import polars as pl
 from src.config.settings import get_settings
 from src.config.aws_client import configure_duckdb_s3
-from src.config.logger import get_logger
+from src.config.storage import object_paths, sql_files
 
-log = get_logger("finpulse.dq_tier2")
-
-
-def _setup_duckdb_s3(con: duckdb.DuckDBPyConnection) -> None:
+def _setup_duckdb_s3(con):
     configure_duckdb_s3(con)
 
-
-def _compute_monthly_balance(
-    con: duckdb.DuckDBPyConnection,
-    composite_keys: list[str],
-    txn_year: int,
-    txn_month: int,
-) -> dict[str, float]:
-    """
-    [FP-101] Compute current-cycle balance per composite card key (User_Card).
-    Scoped to the same billing month as the incoming batch to simulate a
-    monthly billing cycle — avoids unbounded balance accumulation across years.
-    """
+def _compute_monthly_balance(con, composite_keys, txn_year, txn_month, exclude_silver_key=None):
     settings = get_settings()
-    if not composite_keys:
+    excluded = f"s3://{settings.s3_bucket}/{exclude_silver_key}"
+    paths = [p for p in object_paths(settings.s3_prefix_silver, '.parquet') if p != excluded]
+    if not paths or not composite_keys:
         return {}
-    key_list = ", ".join(f"'{k}'" for k in composite_keys)
-    try:
-        result = con.execute(f"""
-            SELECT
-                (CAST("User" AS VARCHAR) || '_' || CAST("Card" AS VARCHAR)) AS composite_key,
-                SUM("Amount") AS total_spent
-            FROM read_parquet(
-                's3://{settings.s3_bucket}/{settings.s3_prefix_gold}year=*/month=*/fact_transactions.parquet',
-                hive_partitioning=true
-            )
-            WHERE partition_year  = {txn_year}
-              AND partition_month = {txn_month}
-              AND (CAST("User" AS VARCHAR) || '_' || CAST("Card" AS VARCHAR)) IN ({key_list})
-            GROUP BY 1
-        """).fetchdf()
-        return dict(zip(result["composite_key"].tolist(), result["total_spent"].tolist()))
-    except Exception:
-        log.info("Gold layer empty or no matching cards — monthly balances default to 0")
-        return {}
+    con.register('wanted_cards', pl.DataFrame({'composite_key':composite_keys}).to_pandas())
+    rows = con.execute(f"""
+        SELECT CAST("User" AS VARCHAR) || '_' || CAST("Card" AS VARCHAR) AS composite_key,
+               SUM(Amount) AS total_spent
+        FROM read_parquet({sql_files(paths)}, union_by_name=true)
+        WHERE year(transaction_timestamp)=? AND month(transaction_timestamp)=?
+          AND (CAST("User" AS VARCHAR) || '_' || CAST("Card" AS VARCHAR)) IN (SELECT composite_key FROM wanted_cards)
+        GROUP BY 1
+    """, [txn_year, txn_month]).fetchall()
+    return dict(rows)
 
-
-def _load_dims(con: duckdb.DuckDBPyConnection) -> None:
+def _load_dims(con):
     settings = get_settings()
-    con.execute(f"""
-        CREATE OR REPLACE VIEW dim_cards AS
-        SELECT * FROM read_parquet('s3://{settings.s3_bucket}/raw/cards.parquet')
-    """)
-    con.execute(f"""
-        CREATE OR REPLACE VIEW dim_users AS
-        SELECT *, ROW_NUMBER() OVER () - 1 AS user_id
-        FROM read_parquet('s3://{settings.s3_bucket}/raw/users.parquet')
-    """)
+    cards = f"s3://{settings.s3_bucket}/{settings.raw_cards_key}".replace("'", "''")
+    users = f"s3://{settings.s3_bucket}/{settings.raw_users_key}".replace("'", "''")
+    con.execute(f"CREATE VIEW dim_cards AS SELECT * FROM read_parquet('{cards}')")
+    # Stable physical identity works for both legacy raw users and new uploads.
+    con.execute(f"CREATE VIEW dim_users AS SELECT * EXCLUDE(file_row_number), file_row_number AS user_id FROM read_parquet('{users}', file_row_number=true)")
+    if con.execute('SELECT COUNT(*) FROM (SELECT "User", "CARD INDEX" FROM dim_cards GROUP BY 1,2 HAVING COUNT(*)>1)').fetchone()[0]:
+        raise ValueError('Duplicate User/Card dimension keys')
 
-
-def run_tier2(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+def run_tier2(df: pl.DataFrame, exclude_silver_key=None):
     settings = get_settings()
     con = duckdb.connect()
-    _setup_duckdb_s3(con)
-    _load_dims(con)
-
-    # [FP-101] Composite key: User_Card — uniquely identifies a card across all users
-    df = df.with_columns(
-        (pl.col("User").cast(pl.Utf8) + "_" + pl.col("Card").cast(pl.Utf8)).alias("composite_key")
-    )
-
-    # Derive billing cycle from the batch's transaction timestamps
-    txn_year  = df["transaction_timestamp"].dt.year().mode().item()
-    txn_month = df["transaction_timestamp"].dt.month().mode().item()
-
-    composite_keys = df["composite_key"].unique().to_list()
-    monthly_balances = _compute_monthly_balance(con, composite_keys, txn_year, txn_month)
-
-    # Enrich: join credit limit + FICO score from dims
-    con.register("batch_df", df.to_pandas())
-    enriched = con.execute("""
-        SELECT
-            b.*,
-            TRY_CAST(REPLACE(c."Credit Limit", '$', '') AS DOUBLE) AS credit_limit,
-            u."FICO Score" AS fico_score,
-            u."Person"     AS person_name
-        FROM batch_df b
-        LEFT JOIN dim_cards c
-            ON CAST(b."Card" AS VARCHAR) = CAST(c."CARD INDEX" AS VARCHAR)
-           AND CAST(b."User" AS VARCHAR) = CAST(c."User"       AS VARCHAR)
-        LEFT JOIN dim_users u
-            ON CAST(b."User" AS VARCHAR) = CAST(u.user_id AS VARCHAR)
-    """).pl()
-
-    # [FP-101] CUR keyed on composite_key to avoid cross-user balance collision
-    def compute_cur(row) -> float:
-        key   = row["composite_key"]
-        spent = monthly_balances.get(key, 0.0) + (row["Amount"] or 0.0)
-        limit = row["credit_limit"]
-        if not limit or limit <= 0:
-            return 0.0
-        return spent / limit
-
-    cur_values = [compute_cur(r) for r in enriched.iter_rows(named=True)]
-    enriched = enriched.with_columns(pl.Series("cur_ratio", cur_values, dtype=pl.Float64))
-
-    # Risk flags — Tier 2 Business Logic (BR-T2-01, BR-RK-03)
-    enriched = enriched.with_columns([
-        (pl.col("cur_ratio") > settings.cur_high_risk_threshold).alias("flag_high_cur"),
-        (
-            pl.col("fico_score").is_not_null()
-            & (pl.col("fico_score") < settings.fico_subprime_cutoff)
-        ).alias("flag_subprime"),
-    ])
-
-    # Dual-factor risk matrix: FICO × CUR (BR-RK-03, CFPB 2023 / Basel II Principle 9)
-    enriched = enriched.with_columns(
-        pl.when(pl.col("flag_high_cur") & pl.col("flag_subprime"))
-        .then(pl.lit("CRITICAL_RISK"))
-        .when(pl.col("flag_high_cur"))
-        .then(pl.lit("HIGH_RISK"))
-        .when(pl.col("flag_subprime"))
-        .then(pl.lit("SUBPRIME_RISK"))
-        .otherwise(pl.lit("NORMAL"))
-        .alias("risk_label")
-    )
-
-    # Hard reject: single transaction exceeds the card's total credit limit (BR-T2-01)
-    enriched = enriched.with_columns(
-        pl.when(
-            pl.col("credit_limit").is_not_null()
-            & (pl.col("Amount") > pl.col("credit_limit"))
-        )
-        .then(pl.lit("EXCEEDS_CREDIT_LIMIT"))
-        .otherwise(pl.lit(None))
-        .alias("tier2_error_code")
-    )
-
-    passed = enriched.filter(pl.col("tier2_error_code").is_null())
-    failed = enriched.filter(pl.col("tier2_error_code").is_not_null())
-
-    log.info(
-        "Tier 2 DQ complete",
-        extra={
-            "passed": len(passed),
-            "failed": len(failed),
-            "critical_risk": enriched.filter(pl.col("risk_label") == "CRITICAL_RISK").height,
-            "high_risk":     enriched.filter(pl.col("risk_label") == "HIGH_RISK").height,
-        },
-    )
-    return passed, failed
+    try:
+        _setup_duckdb_s3(con)
+        con.execute("SET TimeZone='UTC'")
+        _load_dims(con)
+        df = df.with_row_index('_input_order').with_columns(
+            (pl.col('User').cast(pl.String)+'_'+pl.col('Card').cast(pl.String)).alias('composite_key'))
+        con.register('batch_df', df.to_pandas())
+        enriched = con.execute("""
+            SELECT b.*, TRY_CAST(REPLACE(REPLACE(c."Credit Limit", '$', ''), ',', '') AS DOUBLE) AS credit_limit,
+                   u."FICO Score" AS fico_score, c."Card Type" AS card_type
+            FROM batch_df b
+            LEFT JOIN dim_cards c ON b."User"=c."User" AND b."Card"=c."CARD INDEX"
+            LEFT JOIN dim_users u ON b."User"=u.user_id
+        """).pl()
+        order = ['transaction_timestamp'] + (['source_row_id'] if 'source_row_id' in enriched.columns else ['_input_order'])
+        enriched = enriched.sort(order)
+        balances = {}
+        rows = []
+        for row in enriched.iter_rows(named=True):
+            key, ts = row['composite_key'], row['transaction_timestamp']
+            month = (ts.year, ts.month)
+            if month not in balances:
+                balances[month] = _compute_monthly_balance(con, df['composite_key'].unique().to_list(), *month, exclude_silver_key)
+            spent = balances[month].get(key, 0.0)
+            limit, fico, kind = row['credit_limit'], row['fico_score'], row['card_type']
+            known_type = kind in ('Credit', 'Debit', 'Debit (Prepaid)')
+            valid_limit = limit is not None and math.isfinite(limit) and limit > 0
+            valid_fico = fico is not None and 300 <= fico <= 850
+            error = None
+            if not known_type or (kind == 'Credit' and (not valid_limit or not valid_fico)):
+                error = 'MISSING_OR_INVALID_CREDIT_PROFILE'
+            elif kind == 'Credit' and row['Amount'] > limit:
+                error = 'EXCEEDS_CREDIT_LIMIT'
+            cur = (spent + row['Amount']) / limit if kind == 'Credit' and valid_limit else None
+            high = bool(cur is not None and cur > settings.cur_high_risk_threshold and not error)
+            subprime = bool(kind == 'Credit' and valid_fico and fico < settings.fico_subprime_cutoff and not error)
+            label = ('INSUFFICIENT_DATA' if error else 'NOT_APPLICABLE' if kind != 'Credit' else
+                     'CRITICAL_RISK' if high and subprime else 'HIGH_RISK' if high else 'SUBPRIME_RISK' if subprime else 'NORMAL')
+            row.update(cur_ratio=cur, flag_high_cur=high, flag_subprime=subprime,
+                       risk_label=label, tier2_error_code=error, rule_version='credit-proxy-v2')
+            # Rejected transactions do not contribute to subsequent accepted spend.
+            if not error:
+                balances[month][key] = spent + row['Amount']
+            rows.append(row)
+        schema = {**enriched.schema, 'cur_ratio':pl.Float64, 'flag_high_cur':pl.Boolean,
+                  'flag_subprime':pl.Boolean, 'risk_label':pl.String,
+                  'tier2_error_code':pl.String, 'rule_version':pl.String}
+        result = pl.DataFrame(rows, schema=schema).drop('_input_order')
+        return result.filter(pl.col('tier2_error_code').is_null()), result.filter(pl.col('tier2_error_code').is_not_null())
+    finally:
+        con.close()

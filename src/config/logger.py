@@ -14,9 +14,9 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             log_obj["exception"] = self.formatException(record.exc_info)
-        if hasattr(record, "extra"):
-            log_obj.update(record.extra)
-        return json.dumps(log_obj)
+        standard = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
+        log_obj.update({k: v for k, v in record.__dict__.items() if k not in standard and k not in log_obj})
+        return json.dumps(log_obj, default=str)
 
 
 def get_logger(name: str) -> logging.Logger:

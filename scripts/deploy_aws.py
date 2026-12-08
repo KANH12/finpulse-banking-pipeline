@@ -4,6 +4,7 @@ import os
 import time
 
 import boto3
+from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -57,6 +58,14 @@ environment = {
         "SCHEDULER_MANAGED": "true",
     }
 }
+for name, default in {
+    "S3_PREFIX_BRONZE": "v2/bronze/", "S3_PREFIX_SILVER": "v2/silver/",
+    "S3_PREFIX_GOLD": "v2/gold/", "S3_PREFIX_QUARANTINE": "v2/quarantine/",
+    "S3_PREFIX_STATE": "v2/state/", "S3_STATE_KEY": "v2/state/state.json",
+    "RAW_TRANSACTIONS_KEY": "raw/transactions.parquet",
+    "RAW_USERS_KEY": "raw/users.parquet", "RAW_CARDS_KEY": "raw/cards.parquet",
+}.items():
+    environment["Variables"][name] = os.getenv(name, default)
 
 try:
     function_arn = lambda_client.get_function(FunctionName=FUNCTION_NAME)["Configuration"]["FunctionArn"]
@@ -82,6 +91,15 @@ except lambda_client.exceptions.ResourceNotFoundException:
     )["FunctionArn"]
 
 lambda_client.get_waiter("function_active").wait(FunctionName=FUNCTION_NAME)
+
+try:
+    lambda_client.put_function_concurrency(FunctionName=FUNCTION_NAME, ReservedConcurrentExecutions=1)
+except ClientError as error:
+    detail = error.response.get("Error", {})
+    if detail.get("Code") != "InvalidParameterValueException" or "UnreservedConcurrentExecution" not in detail.get("Message", ""):
+        raise
+    print("Reserved concurrency unavailable at this account quota; S3 conditional lease protects each namespace.")
+
 
 scheduler_policy = {
     "Version": "2012-10-17",

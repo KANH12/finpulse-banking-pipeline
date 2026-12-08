@@ -1,4 +1,6 @@
 import boto3
+import tempfile
+from pathlib import Path
 from functools import lru_cache
 from botocore.config import Config
 from src.config.settings import get_settings
@@ -23,9 +25,14 @@ def configure_duckdb_s3(con) -> None:
     settings = get_settings()
     # Lambda does not expose a writable home directory; /tmp is its writable
     # runtime volume and lets DuckDB cache/install the httpfs extension.
-    con.execute("SET home_directory='/tmp';")
+    con.execute("SET home_directory=?;", [tempfile.gettempdir()])
     con.execute("SET TimeZone='UTC';")
-    con.execute("INSTALL httpfs; LOAD httpfs;")
+    bundled_extensions = Path(__file__).resolve().parents[2] / "duckdb_extensions"
+    if bundled_extensions.is_dir():
+        con.execute("SET extension_directory=?;", [str(bundled_extensions)])
+        con.execute("LOAD httpfs;")
+    else:
+        con.execute("INSTALL httpfs; LOAD httpfs;")
     con.execute(f"SET s3_region='{_sql_literal(settings.aws_region)}';")
     con.execute(f"SET s3_access_key_id='{_sql_literal(settings.aws_access_key_id)}';")
     con.execute(f"SET s3_secret_access_key='{_sql_literal(settings.aws_secret_access_key)}';")

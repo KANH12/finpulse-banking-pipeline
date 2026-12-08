@@ -25,6 +25,20 @@ _load_cloud_secrets()
 import plotly.express as px
 import plotly.graph_objects as go
 import pandas as pd
+import functools
+import logging
+import math
+
+def data_guard(func):
+    @functools.wraps(func)
+    def guarded(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            logging.getLogger(__name__).exception("Dashboard data load failed")
+            st.error("Unable to load this view. Check storage access, schema and pipeline status; risk status is unavailable.")
+    return guarded
+
 from src.dashboard.queries import (
     load_pipeline_health,
     load_error_breakdown,
@@ -96,6 +110,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.divider()
+st.caption("Synthetic IBM transactions replayed in micro-batches. Event dates describe the historical dataset; ingestion dates describe pipeline activity.")
+
+dataset = st.radio("Dataset", ["IBM historical replay", "Controlled rule demo"], horizontal=True, key="dataset_choice")
+namespace = 'validation-20261208/' if dataset == 'Controlled rule demo' else None
+if namespace:
+    st.info("Controlled rule demo: 10 deliberately constructed synthetic transactions for validating the rules and retry behavior. These are not observed portfolio results or default predictions.")
 
 tab_de, tab_biz = st.tabs(["Pipeline Health", "Risk Dashboard"])
 
@@ -129,21 +149,26 @@ def _label(text: str) -> None:
 # ── PIPELINE HEALTH ──────────────────────────────────────────────────────────
 with tab_de:
     @st.fragment(run_every=60)
+    @data_guard
     def de_screen():
-        health    = load_pipeline_health()
+        health    = load_pipeline_health(namespace=namespace)
         bronze    = health["bronze_total"]
         silver    = health["silver_total"]
-        rejected  = bronze - silver
+        rejected  = health["quarantine_total"]
+        gap = health["reconciliation_gap"]
         pass_pct  = health["health_score"]
 
         # KPI strip
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Bronze — Ingested",  f"{bronze:,}")
         c2.metric("Silver — Passed DQ", f"{silver:,}")
-        c3.metric("Quarantine — Rejected", f"{rejected:,}",
-                  delta=f"-{rejected}" if rejected else None,
-                  delta_color="inverse")
+        c3.metric("Quarantine — Rejected", f"{rejected:,}")
         c4.metric("DQ Pass Rate", f"{pass_pct:.1f}%")
+
+        if gap != 0:
+            st.warning(f"Reconciliation gap: {gap:+,} records. These are not automatically classified as rejected.")
+        last_success = pd.to_datetime(health['last_success'], utc=True).strftime('%Y-%m-%d %H:%M:%S UTC') if health['last_success'] else 'not available'
+        st.caption(f"Last successful cycle: {last_success}; pending batch: {health['pending_batch'] or 'none'}")
 
         # Progress bar
         bar_color = "#16a34a" if pass_pct >= 95 else "#d97706" if pass_pct >= 80 else "#dc2626"
@@ -161,7 +186,7 @@ with tab_de:
 
         with col_left:
             _label("Rejection by Error Type")
-            errors = load_error_breakdown()
+            errors = load_error_breakdown(namespace=namespace)
             if errors:
                 err_df = pd.DataFrame(errors).sort_values("count", ascending=True)
                 fig = px.bar(
@@ -175,16 +200,16 @@ with tab_de:
                 fig.update_layout(**_layout(height=260, xaxis_title="Records", yaxis_title=""))
                 st.plotly_chart(fig, width="stretch")
             else:
-                st.caption("No quarantine records — DQ gate is clean.")
+                st.caption("No quarantine records in this namespace.")
 
         with col_right:
             _label("Pass vs Reject")
             if bronze > 0:
                 fig2 = go.Figure(go.Pie(
-                    labels=["Passed", "Rejected"],
-                    values=[silver, rejected],
+                    labels=["Passed", "Quarantined", "Unreconciled"],
+                    values=[silver, rejected, max(gap, 0)],
                     hole=0.68,
-                    marker_colors=["#16a34a", "#dc2626"],
+                    marker_colors=["#16a34a", "#dc2626", "#d97706"],
                     textinfo="percent",
                     hovertemplate="%{label}: %{value:,}<extra></extra>",
                 ))
@@ -202,10 +227,12 @@ with tab_de:
         st.caption("Read-only view. No reprocessing or remediation.")
 
         ERROR_META = {
+            "SOURCE_TRANSACTION_ERROR": ("#64748b", "Source reports a transaction failure; excluded from accepted spending"),
             "NULL_CRITICAL_FIELD":   ("#dc2626", "Missing required field — User, Card, or Amount is null"),
             "INVALID_AMOUNT":        ("#ea580c", "Amount is zero or negative"),
             "FUTURE_TIMESTAMP":      ("#d97706", "Transaction timestamp is ahead of ingestion time"),
             "DUPLICATE_TRANSACTION": ("#7c3aed", "Record already exists in Gold — dedup check failed"),
+            "MISSING_OR_INVALID_CREDIT_PROFILE": ("#64748b", "Credit profile or card type is missing or invalid"),
             "EXCEEDS_CREDIT_LIMIT":  ("#0284c7", "Transaction amount exceeds the card credit limit"),
         }
 
@@ -243,7 +270,7 @@ with tab_de:
                 unsafe_allow_html=True,
             )
 
-        errors = load_error_breakdown()
+        errors = load_error_breakdown(namespace=namespace)
         error_options = ["All"] + [e["error_code"] for e in errors]
         selected = st.selectbox(
             "Filter",
@@ -251,14 +278,16 @@ with tab_de:
             format_func=lambda x: "All error types" if x == "All"
                 else f"{x}  —  {next((e['count'] for e in errors if e['error_code']==x), 0):,} records",
             label_visibility="collapsed",
-            key="q_filter",
+            key=f"q_filter_{namespace or 'ibm'}",
         )
 
         filter_val = None if selected == "All" else selected
-        records = load_quarantine_records(limit=200, filter_error=filter_val)
+        records = load_quarantine_records(limit=200, filter_error=filter_val, namespace=namespace)
 
         if records:
             q_df = pd.DataFrame(records)
+            q_df["Amount"] = pd.to_numeric(q_df.get("Amount"), errors="coerce")
+            q_df["quarantine_time"] = pd.to_datetime(q_df["quarantine_time"], utc=True)
             priority = ["error_code", "error_description", "quarantine_time", "source_batch"]
             rest = [c for c in q_df.columns if c not in priority]
             q_df = q_df[priority + rest]
@@ -276,7 +305,7 @@ with tab_de:
                         "Reason", width="large",
                         help="Why this record was rejected",
                     ),
-                    "quarantine_time": st.column_config.TextColumn("Rejected At", width="medium"),
+                    "quarantine_time": st.column_config.DatetimeColumn("Rejected At (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
                     "source_batch":    st.column_config.TextColumn("Source Batch", width="medium"),
                     "Amount":          st.column_config.NumberColumn("Amount", format="$%.2f"),
                 },
@@ -292,37 +321,41 @@ with tab_de:
 # ── RISK DASHBOARD ───────────────────────────────────────────────────────────
 with tab_biz:
     @st.fragment(run_every=60)
+    @data_guard
     def biz_screen():
         _label("Risk Analysis Window")
-        min_ingestion_date, max_ingestion_date = load_ingestion_date_bounds()
+        basis_label = st.radio("Date basis", ["Transaction date", "Ingestion date"], horizontal=True, key="date_basis")
+        basis = "event" if basis_label == "Transaction date" else "ingestion"
+        st.caption("Credit cards only. CUR proxy = accepted calendar-month spending / credit limit; payments and statement balances are unavailable. Thresholds prioritize review and do not predict default.")
+        min_ingestion_date, max_ingestion_date = load_ingestion_date_bounds(basis, namespace=namespace)
         start_date = end_date = None
         if min_ingestion_date and max_ingestion_date:
             f1, f2 = st.columns(2)
             start_date = f1.date_input(
-                "From ingestion date",
+                "From date",
                 value=min_ingestion_date,
                 min_value=min_ingestion_date,
                 max_value=max_ingestion_date,
-                key="risk_ingestion_start",
+                key=f"risk_{namespace or 'ibm'}_{basis}_start",
             )
             end_date = f2.date_input(
-                "To ingestion date",
+                "To date",
                 value=max_ingestion_date,
                 min_value=min_ingestion_date,
                 max_value=max_ingestion_date,
-                key="risk_ingestion_end",
+                key=f"risk_{namespace or 'ibm'}_{basis}_end",
             )
             if start_date > end_date:
                 st.warning("The start date must be on or before the end date.")
                 return
             st.caption(
-                "All risk metrics below use this ingestion window. The review queue remains ordered by newest ingestion time."
+                "All risk metrics use the selected date basis. Accounts show their latest event in this window; transaction evidence is ordered by ingestion time."
             )
         else:
-            st.caption("No ingestion dates are available yet; showing the current Gold dataset.")
+            st.caption("No Credit dates are available in the selected date basis.")
 
-        risk_data = load_risk_summary(start_date, end_date)
-        risk_drivers = load_risk_drivers(start_date, end_date)
+        risk_data = load_risk_summary(start_date, end_date, basis, namespace=namespace)
+        risk_drivers = load_risk_drivers(start_date, end_date, basis, namespace=namespace)
         risk_map  = {r["risk_label"]: r for r in risk_data} if risk_data else {}
 
         def _val(label, field, default=0):
@@ -340,27 +373,24 @@ with tab_biz:
 
         _label("Portfolio Risk Posture")
         st.caption(
-            "A transaction enters the review queue when credit utilization (CUR) is above 85%. "
+            "A transaction enters the review queue when monthly spend-to-limit proxy is above 85%. "
             "It becomes Critical when CUR >85% and FICO is below 620."
         )
 
         # KPI strip: each metric answers a decision question for the risk analyst.
         c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Portfolio transactions", f"{total_txn:,}",
+        c1.metric("Credit transactions", f"{total_txn:,}",
                   help="All transactions that passed data-quality checks and reached Gold.")
-        c2.metric("Needs review", f"{review_queue:,}",
-                  delta=f"{review_rate:.1f}% of portfolio" if total_txn else None,
-                  delta_color="inverse",
+        c2.metric("Flagged transactions", f"{review_queue:,}",
                   help="High Risk and Critical Risk transactions that should be reviewed first.")
-        c3.metric("At-risk exposure", f"${review_exposure:,.0f}",
-                  help="Transaction value represented by the current review queue; this is exposure, not confirmed loss.")
-        c4.metric("Critical queue", f"{critical:,}",
-                  delta="CUR >85% + FICO <620" if critical else None,
-                  delta_color="inverse",
+        c3.metric("Flagged value ($)", f"${review_exposure:,.0f}",
+                  help="Sum of flagged transaction amounts; not outstanding balance, credit exposure or expected loss.")
+        c4.metric("Critical transactions", f"{critical:,}",
                   help="Highest-priority cases: highly utilized credit combined with a subprime FICO score.")
-        c5.metric("Normal", f"{normal:,}",
-                  delta=f"{normal / total_txn * 100:.1f}%" if total_txn else None,
-                  help="Transactions with neither high utilization nor a subprime FICO signal.")
+        c5.metric("Review accounts", f"{int(risk_drivers.get('review_accounts', 0)):,}",
+                  delta=None,
+                  help="Distinct user-card accounts whose latest event in this window is High or Critical.")
+        st.caption(f"Flagged share of Credit transactions in this window: {review_rate:.1f}%.")
 
         # Status banner — plain text, no emoji
         if critical > 0:
@@ -370,18 +400,21 @@ with tab_biz:
             )
         elif high > 0:
             st.warning(
-                f"{high:,} HIGH RISK transactions — credit utilization exceeds 85% threshold."
+                f"{high:,} HIGH RISK transactions — monthly spend-to-limit proxy exceeds the chosen 85% threshold."
             )
         else:
-            st.success("No critical or high risk transactions in current dataset.")
+            if total_txn:
+                st.success("No High/Critical credit transactions in the selected window.")
+            else:
+                st.info("No v2 Credit data in this window. Run a v2 replay to populate this view.")
 
-        with st.expander("How to interpret the risk signals", expanded=True):
+        with st.expander("How to interpret the risk signals", expanded=False):
             guide = pd.DataFrame([
                 {
-                    "Signal": "High credit utilization (CUR)",
+                    "Signal": "High monthly spend-to-limit proxy",
                     "Rule": "CUR > 85%",
                     "What it reflects": "The card's monthly accepted-spend proxy is close to its credit limit.",
-                    "Analyst action": "Review spending pattern and available credit before approving follow-up activity.",
+                    "Analyst action": "Review spending history and obtain actual balance/payment information.",
                 },
                 {
                     "Signal": "Subprime credit profile",
@@ -396,13 +429,13 @@ with tab_biz:
                     "Analyst action": "Investigate first; validate customer, merchant, and transaction context.",
                 },
                 {
-                    "Signal": "High velocity",
+                    "Signal": "Batch activity",
                     "Rule": "> 3 transactions per card in a micro-batch",
-                    "What it reflects": "Rapid activity that can indicate unusual behavior; shown as context, not a risk label by itself.",
+                    "What it reflects": "Multiple events in a replay batch; not a time-based velocity or fraud signal.",
                     "Analyst action": "Compare with historical customer behavior and merchant pattern.",
                 },
             ])
-            st.dataframe(guide, width="stretch", hide_index=True, height=210)
+            st.table(guide)
 
         _label("What Is Driving the Review Queue")
         d1, d2, d3, d4 = st.columns(4)
@@ -412,7 +445,7 @@ with tab_biz:
                   help="Transactions linked to a subprime customer profile.")
         d3.metric("Both signals", f"{int(risk_drivers.get('dual_factor_count', 0) or 0):,}",
                   help="Dual-factor cases; these form the Critical Risk queue.")
-        d4.metric("Velocity signals", f"{int(risk_drivers.get('velocity_signal_count', 0) or 0):,}",
+        d4.metric("Batch activity flags", f"{int(risk_drivers.get('velocity_signal_count', 0) or 0):,}",
                   help="More than three transactions for the same card within one micro-batch. Context for investigation.")
 
         st.divider()
@@ -455,9 +488,9 @@ with tab_biz:
                 )
 
         with col_r:
-            _label("Daily Transaction Volume & Risk Count")
+            _label(f"Daily Volume & Risk Count — {basis_label}")
             st.caption("Bars show pipeline volume. The red line shows review-queue arrivals, helping separate higher risk from higher traffic.")
-            trend_data = load_daily_trend(start_date, end_date)
+            trend_data = load_daily_trend(start_date, end_date, basis, namespace=namespace)
             if trend_data:
                 trend_df = pd.DataFrame(trend_data)
                 fig = go.Figure()
@@ -476,39 +509,44 @@ with tab_biz:
                     hovertemplate="<b>%{x}</b><br>Risk: %{y:,}<extra></extra>",
                 ))
                 fig.update_layout(**_layout(height=290))
-                fig.update_yaxes(title_text="Transactions")
+                fig.update_yaxes(title_text="Transactions", rangemode="tozero", tickformat=",d",
+                    dtick=max(1, math.ceil(float(trend_df["txn_count"].max()) / 5)))
                 fig.update_layout(
                     yaxis2=dict(
                         title="Risk Count",
                         overlaying="y",
                         side="right",
+                        rangemode="tozero",
+                        tick0=0,
+                        dtick=max(1, math.ceil(float(trend_df["risk_count"].max()) / 5)),
+                        tickformat=",d",
                         gridcolor=GRID_COLOR,
                         zeroline=False,
                     )
                 )
                 st.plotly_chart(fig, width="stretch")
 
-                _label("Latest Ingestion Days")
+                _label(f"Latest Days — {basis_label}")
                 latest_days = trend_df.sort_values("day", ascending=False).head(3).copy()
                 latest_days["Review rate"] = (
                     latest_days["risk_count"] / latest_days["txn_count"] * 100
                 ).fillna(0).round(1).astype(str) + "%"
                 latest_days = latest_days.rename(
                     columns={
-                        "day": "Ingestion day",
+                        "day": "Date",
                         "txn_count": "Transactions",
-                        "risk_count": "Needs review",
+                        "risk_count": "Flagged transactions",
                     }
                 )
                 st.dataframe(
-                    latest_days[["Ingestion day", "Transactions", "Needs review", "Review rate"]],
+                    latest_days[["Date", "Transactions", "Flagged transactions", "Review rate"]],
                     width="stretch",
                     hide_index=True,
                     height=38 * (len(latest_days) + 1) + 2,
                     column_config={
-                        "Ingestion day": st.column_config.DateColumn("Ingestion day"),
+                        "Date": st.column_config.DateColumn("Date"),
                         "Transactions": st.column_config.NumberColumn("Transactions", format="%,d"),
-                        "Needs review": st.column_config.NumberColumn("Needs review", format="%,d"),
+                        "Flagged transactions": st.column_config.NumberColumn("Flagged transactions", format="%,d"),
                     },
                 )
             else:
@@ -519,11 +557,12 @@ with tab_biz:
         col_m1, col_m2 = st.columns(2)
 
         with col_m1:
-            _label("MCC Category — Volume & Avg Credit Utilization")
+            _label("MCC Category — Volume & Avg Spend-to-Limit Proxy")
             st.caption("Prioritize merchant categories with both meaningful spend and warm/red CUR coloring; they concentrate utilization pressure.")
-            mcc_data = load_mcc_breakdown(start_date, end_date)
+            mcc_data = load_mcc_breakdown(start_date, end_date, basis, namespace=namespace)
             if mcc_data:
                 mcc_df = pd.DataFrame(mcc_data).head(15)
+                mcc_df["MCC"] = mcc_df["MCC"].astype(str)
                 fig = px.bar(
                     mcc_df.sort_values("total_amount", ascending=True),
                     x="total_amount", y="MCC",
@@ -539,23 +578,26 @@ with tab_biz:
                     textposition="outside",
                     textfont_size=9,
                 )
+                fig.update_yaxes(type="category")
                 fig.update_layout(
                     **_layout(height=380),
-                    coloraxis_colorbar=dict(title="Avg CUR", len=0.55, thickness=10),
+                    coloraxis_colorbar=dict(title="Avg proxy", tickformat=".0%", len=0.55, thickness=10),
                 )
                 st.plotly_chart(fig, width="stretch")
 
         with col_m2:
             _label("Credit Review Queue — High/Critical Accounts")
             st.caption(
-                "One row per user-card account. Peak CUR and the Subprime signal explain why an account is prioritised; "
+                "One row per user-card account whose latest event in the selected window needs review. Peak proxy is historical within this window; "
                 "this is a review queue, not a default decision."
             )
             account_records = load_credit_review_accounts(
-                limit=50, start_date=start_date, end_date=end_date
+                limit=50, start_date=start_date, end_date=end_date, basis=basis, namespace=namespace
             )
             if account_records:
                 account_df = pd.DataFrame(account_records)
+                account_df["Latest CUR proxy"] = (account_df["latest_cur_ratio"] * 100).round(1).astype(str) + "%"
+                account_df["latest_signal_at"] = pd.to_datetime(account_df["latest_signal_at"], utc=True)
                 account_df["Peak CUR"] = (
                     account_df["peak_cur_ratio"].astype(float) * 100
                 ).round(1).astype(str) + "%"
@@ -570,7 +612,7 @@ with tab_biz:
                     }
                 )
                 show = [
-                    "User ID", "Card", "Risk level", "Peak CUR", "Subprime",
+                    "User ID", "Card", "Risk level", "Latest CUR proxy", "Peak CUR", "Subprime",
                     "Flagged transactions", "Latest signal",
                 ]
 
@@ -585,10 +627,10 @@ with tab_biz:
                         "Peak CUR": st.column_config.TextColumn("Peak CUR", width="small"),
                         "Subprime": st.column_config.CheckboxColumn("Subprime"),
                         "Flagged transactions": st.column_config.NumberColumn("Flagged txns", format="%,d"),
-                        "Latest signal": st.column_config.TextColumn("Latest signal", width="medium"),
+                        "Latest signal": st.column_config.DatetimeColumn("Latest ingestion (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
                     },
                 )
-                st.caption(f"{len(account_df):,} account(s), ordered by review priority and peak CUR")
+                st.caption(f"{len(account_df):,} account(s), ordered by latest review priority and latest CUR proxy")
             else:
                 st.caption("No accounts currently need High/Critical review.")
 
@@ -598,30 +640,32 @@ with tab_biz:
             "Transaction-level evidence for the account queue. The source fraud label is shown for reference only; "
             "it is not an input to the FICO/CUR credit-review rules."
         )
-        hr_records = load_recent_high_risk(limit=50, start_date=start_date, end_date=end_date)
+        hr_records = load_recent_high_risk(limit=50, start_date=start_date, end_date=end_date, basis=basis, namespace=namespace)
         if hr_records:
             hr_df = pd.DataFrame(hr_records)
+            hr_df["transaction_timestamp"] = pd.to_datetime(hr_df["transaction_timestamp"], utc=True)
             if "Amount" in hr_df.columns:
                 hr_df["Amount"] = hr_df["Amount"].apply(lambda x: f"${x:,.2f}" if x else "$0")
             if "cur_ratio" in hr_df.columns:
-                hr_df["CUR"] = (hr_df["cur_ratio"].astype(float) * 100).round(1).astype(str) + "%"
+                hr_df["CUR proxy"] = (hr_df["cur_ratio"].astype(float) * 100).round(1).astype(str) + "%"
                 hr_df = hr_df.drop(columns=["cur_ratio"])
             hr_df = hr_df.rename(columns={"is_fraud": "Source fraud label"})
             show = [c for c in [
-                "transaction_timestamp", "Amount", "Merchant Name", "MCC", "risk_label",
-                "CUR", "flag_subprime", "flag_high_velocity", "Source fraud label",
+                "transaction_timestamp", "Amount", "Merchant Name", "MCC", "risk_label", "User", "Card",
+                "CUR proxy", "flag_subprime", "flag_high_velocity", "Source fraud label",
             ] if c in hr_df.columns]
             st.dataframe(
                 hr_df[show],
                 width="stretch",
                 height=300,
                 column_config={
-                    "transaction_timestamp": st.column_config.TextColumn("Timestamp", width="medium"),
+                    "transaction_timestamp": st.column_config.DatetimeColumn("Transaction time (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
+                    "Merchant Name": st.column_config.TextColumn("Merchant ID"),
                     "risk_label": st.column_config.TextColumn("Risk", width="small"),
                     "Amount": st.column_config.TextColumn("Amount", width="small"),
-                    "CUR": st.column_config.TextColumn("CUR", width="small"),
+                    "CUR proxy": st.column_config.TextColumn("CUR proxy", width="small"),
                     "flag_subprime": st.column_config.CheckboxColumn("Subprime"),
-                    "flag_high_velocity": st.column_config.CheckboxColumn("High velocity"),
+                    "flag_high_velocity": st.column_config.CheckboxColumn("Batch activity"),
                     "Source fraud label": st.column_config.TextColumn("Source fraud label", width="small"),
                 },
             )

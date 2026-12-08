@@ -1,241 +1,138 @@
-# FinPulse - Transaction Data Quality & Risk Observability
+# FinPulse — Card Data Quality & Credit Review Prototype
 
-[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![AWS](https://img.shields.io/badge/AWS-Lambda%20%7C%20S3%20%7C%20EventBridge-FF9900.svg)](https://aws.amazon.com/)
-[![DuckDB](https://img.shields.io/badge/OLAP-DuckDB-FFF000.svg)](https://duckdb.org/)
-[![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B.svg)](https://streamlit.io/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+Live dashboard: https://finpulse-banking-pipeline-v01.streamlit.app/
+AWS validation snapshot: docs/DEPLOYMENT_V2_20261208.txt.
+Five-minute presentation guide: docs/DEMO_SCRIPT_V2.txt.
 
-**Live dashboard:** [finpulse-banking-pipeline-v01.streamlit.app](https://finpulse-banking-pipeline-v01.streamlit.app)
+FinPulse replays one immutable, timestamp-sorted synthetic Parquet file in small
+batches. One Lambda orchestrates Producer -> DQ -> Analytics; Streamlit/DuckDB
+expose reconciliation and rule-based Credit-card review signals.
 
-FinPulse is a **serverless micro-batch data pipeline** for banking-card transaction observability. It reads a small, timestamp-ordered batch of synthetic transactions, applies technical and business data-quality checks, preserves rejected records in a quarantine area, and publishes an analyst-facing dashboard.
+This educational prototype does not predict default, authorize real payments, or
+calculate an actual outstanding balance. Historical DOCX/PPTX drafts have not
+been rewritten; use docs/REPORT_SCOPE_V2.txt to reconcile their stronger claims.
 
-The project is an educational prototype for **data quality, auditability, and rule-based review prioritisation**. It is **not** a production banking system, a fraud model, or an automated credit-decision engine.
+## Credit rules
 
-## Why this project
+- All card types are ingested. Only Credit receives credit rules. Debit and
+  Debit (Prepaid) get NOT_APPLICABLE, null proxy, no credit risk flags.
+- CUR proxy = accepted positive spending for the same User/Card/calendar month,
+  including earlier accepted events in the batch, divided by limit. Months use UTC.
+  No payments, opening balance, carried debt or actual statement cycle is modeled.
+- High: proxy >85%; Subprime: FICO <620; Critical: both. The 85% threshold is a
+  chosen prototype setting, not a legal standard or calibrated default threshold.
+- Missing/invalid Credit limit/FICO, missing matches or unknown card type go to
+  Quarantine with MISSING_OR_INVALID_CREDIT_PROFILE, never NORMAL.
+- A single Credit amount above limit is excluded from analysis by prototype policy.
+  This does not decline an actual payment. Rejected events do not increase spend.
+- Nonpositive/nonfinite amounts are outside this positive-spend prototype. Negative
+  amounts are not universally banking errors; refunds/reversals need a separate model.
+- Source fraud labels and batch activity are not credit decision inputs.
 
-Transaction pipelines need more than a successful file load. Teams need to know which records were accepted, why a record was rejected, and which accepted records deserve review first.
-
-FinPulse demonstrates that workflow end to end:
-
-- ingest only the next small batch instead of replaying the full dataset;
-- separate valid records from invalid records without discarding the latter;
-- retain error codes and the source batch for audit and debugging;
-- attach transparent FICO/CUR review signals to accepted transactions; and
-- expose pipeline health, quarantine reasons, and review queues in a dashboard.
-
-## Architecture
-
-```text
-IBM synthetic transaction CSVs
-          |
-          | one-time conversion and upload
-          v
-Amazon S3 /raw
-  users.parquet | cards.parquet | transactions.parquet
-          |
-          | EventBridge Scheduler (default: rate 2 hours)
-          v
-Lambda container: one orchestrated micro-batch cycle
-          |
-          +--> Producer
-          |      reads next N timestamp-ordered rows using saved S3 state
-          |      writes bronze/batch_*.parquet
-          |
-          +--> Tier 1 DQ gate
-          |      nulls, invalid amounts, future timestamps, duplicates
-          |
-          +--> Tier 2 business gate
-          |      credit-limit check + FICO/CUR enrichment
-          |
-          +--> Silver accepted records  --------> S3 /silver
-          |            |
-          |            +------------------------> S3 /quarantine (JSON + error code)
-          |
-          +--> Analytics writer ---------------> S3 /gold (partitioned Parquet + dimensions)
-                                                     |
-                                                     v
-                                      Streamlit dashboard with DuckDB S3 queries
-```
-
-The deployed path uses **one Lambda container**. Its orchestrator runs producer, DQ gate, and analytics sequentially in a single invocation. This keeps the prototype easy to trace while retaining the logical stage boundaries.
-
-## Data layers
-
-| Layer | Storage | Purpose |
-| --- | --- | --- |
-| Raw | `s3://<bucket>/raw/` | Source users, cards, and timestamp-sorted transactions in Parquet. |
-| Bronze | `bronze/` | Immutable micro-batch output before validation. |
-| Silver | `silver/` | Records that passed Tier 1 and Tier 2 checks. |
-| Quarantine | `quarantine/` | Rejected records, error code, rejection time, and source Bronze key. |
-| Gold | `gold/year=<year>/month=<month>/` | Accepted fact records for dashboard queries, plus supporting dimension extracts. |
-| State | `state/state.json` | Last processed timestamp and running processed-row count. |
-
-## Data-quality and review rules
-
-### Tier 1 - technical data quality
-
-| Error code | Rule | Result |
-| --- | --- | --- |
-| `NULL_CRITICAL_FIELD` | `User`, `Card`, or `Amount` is null | Quarantine |
-| `INVALID_AMOUNT` | Amount is zero or negative | Quarantine |
-| `FUTURE_TIMESTAMP` | Transaction timestamp is later than ingestion time | Quarantine |
-| `DUPLICATE_TRANSACTION` | Composite transaction ID already exists in Gold | Quarantine |
-
-### Tier 2 - business validation and review signals
-
-| Rule / signal | Logic | Result |
-| --- | --- | --- |
-| `EXCEEDS_CREDIT_LIMIT` | One transaction amount exceeds its card credit limit | Quarantine |
-| High CUR | Monthly accepted-spend proxy / credit limit is greater than 85% | `HIGH_RISK` review signal |
-| Subprime FICO | FICO score is below 620 | `SUBPRIME_RISK` review signal |
-| Dual-factor risk | CUR > 85% **and** FICO < 620 | `CRITICAL_RISK` review signal |
-| High velocity | More than 3 transactions for a card in the same replayed micro-batch | Dashboard context only; not a risk label by itself |
-
-### How CUR is calculated
-
-FinPulse uses a **monthly accepted-spend proxy**, not an actual bank statement balance:
+## Architecture and recovery
 
 ```text
-CUR = (accepted spending already written to Gold for the same user-card-month
-       + current transaction amount)
-      / card credit limit
+Immutable S3 raw Parquet
+  -> Scheduler -> one Lambda: Producer -> DQ -> Analytics
+                  |              |              |
+               v2/bronze     v2/silver        v2/gold
+                                  +-> v2/quarantine
+                    v2/state/state.json
+                              |
+                      DuckDB + Streamlit
 ```
 
-FICO is read from the customer dimension and credit limit from the card dimension. The combined FICO/CUR rule is a transparent way to prioritise analyst review; it does not predict default or decide whether a transaction should be declined.
+The cursor is physical source_row_id, not a strict timestamp predicate. Equal
+timestamps cannot skip rows. The transaction object's ETag/size are checkpointed;
+replacement is refused. Keep transaction/user/card raw files immutable. Customer
+identity is the physical row of raw users, matching the dataset's positional IDs.
+Source-row identity detects replay delivery duplicates; it is not an unavailable
+upstream payment ID and does not conflate legitimate same-time/same-amount events.
 
-## Dataset
+State retains a pending batch. Bronze stages it without advancing the committed
+cursor. DQ uses deterministic output names and records DQ_COMPLETE. Gold failure
+resumes Analytics; commit happens only after success. If DQ checkpoint fails after
+Silver, retry excludes that batch's own output from history, then replaces the same
+objects. Balance and dedup history read accepted Silver, including unmaterialised
+batches. Permission/schema/read failures propagate; only verified empty prefixes
+are treated as empty. Connections are closed and structured logs retain metadata.
 
-The project uses the synthetic IBM Credit Card Transactions dataset published on [Kaggle](https://www.kaggle.com/datasets/ealtman2019/credit-card-transactions). It contains relational customer, card, and transaction data:
+Every orchestrated cycle acquires an S3 conditional-write lease. A concurrent
+cycle returns BUSY before reading or writing a batch. Lambda leases expire 60
+seconds after the invocation's remaining hard deadline; local runs use a one-hour
+lease and must finish within that bound. Do not bypass the orchestrator or run an
+unbounded external writer against the namespace. The deployment helper also tries
+reserved concurrency=1; small account quotas can refuse it, so the lease remains
+the primary overlap control. This is not a universal exactly-once guarantee.
 
-- `sd254_users.csv` - customer attributes, including `FICO Score`;
-- `sd254_cards.csv` - card attributes, including `Credit Limit`; and
-- `credit_card_transactions-ibm_v2.csv` - timestamped card transactions, merchant information, and an `Is Fraud?` label.
+Gold deliberately rebuilds all accepted Silver each cycle into monthly partitions
+and dimension extracts. It is not incremental aggregation or an atomic snapshot.
+Benchmark before a full-dataset replay. Downstream failures can expose partial
+Gold temporarily while the pending batch remains available for retry.
 
-`Is Fraud?` is retained as a source attribute but is **not** used as the target of the FICO/CUR review rules. FinPulse's risk labels are deterministic business-rule signals, not supervised fraud or default predictions.
+## Data quality and dashboard
 
-## Dashboard
+Tier 1: null User/Card/Amount/timestamp, nonpositive/nonfinite amount, future time,
+nonempty source-reported transaction errors, and duplicate source identity within
+batch or accepted Silver. Source-reported failed transactions never increase the
+accepted-spending proxy. Tier 2: Credit
+profile validity and single Credit transaction above limit. Quarantine preserves
+record, rejection reason and Bronze source key.
 
-### Pipeline health and quarantine
+Batch activity groups User/Card, counts events in a replay batch, and is not a
+rolling-time velocity/fraud detector.
 
-![Pipeline health dashboard](assets/pipeline-health.png)
+Pipeline Health counts actual Bronze, Silver and Quarantine. It shows the signed
+reconciliation gap, pending batch and last successful cycle. A gap is not called
+rejected. Live writes can temporarily cause a gap; inspect pending state.
 
-### Risk review dashboard
+Risk Dashboard reads only Credit facts with rule_version=credit-proxy-v2. It
+separates flagged transaction count/value and account count. Account priority uses
+the latest event in the selected window, by event time/source row, with historical
+peak shown separately. Latest observed event is not actual current account balance.
+Filters support event or ingestion dates. Failed reads show unavailable status,
+not a green no-risk result. Timestamps are UTC; MCC is categorical.
+The dataset selector separates the IBM historical replay from an explicitly
+labelled 10-record controlled fixture. Namespace-aware cache keys and independent
+date widgets prevent the two datasets from mixing during a presentation.
 
-![Risk dashboard](assets/risk-dashboard.png)
+## Setup, tests and deployment
 
+Local tests use Python 3.11; the Lambda image uses Python 3.12 on Amazon Linux 2023
+to support the pinned native wheels. Dashboard shares the direct dependency pins.
+Native imports and S3 processing are checked in an isolated validation function
+before promotion. The image bundles httpfs instead of downloading it on cold start.
 
-The Streamlit dashboard has two views:
-
-- **Pipeline Health** - Bronze/Silver counts, DQ pass rate, rejection distribution, and a filterable quarantine viewer.
-- **Risk Dashboard** - risk-segment distribution, review-queue drivers, daily volume, merchant-category patterns, and the latest high/critical review records.
-
-The dashboard reads S3-backed Parquet/JSON with DuckDB and caches query results for 60 seconds.
-
-## Local setup
-
-### Prerequisites
-
-- Python 3.11+
-- An S3 bucket and AWS credentials with access to it
-- The three IBM dataset CSV files placed in `data/`
-
-### 1. Install dependencies
-
-```bash
-git clone https://github.com/KANH12/finpulse-banking-pipeline.git
-cd finpulse-banking-pipeline
-
+```powershell
 python -m venv .venv
-.venv\Scripts\activate  # Windows PowerShell
-pip install -r requirements.txt
+.venv\Scripts\python -m pip install -r requirements.txt
+# Configure .env using .env.example; do not commit credentials.
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python run_pipeline.py
+.venv\Scripts\python simulate_stream.py --batch-size 20 --max-batches 5
+.venv\Scripts\python -m streamlit run src/dashboard/app.py
 ```
 
-### 2. Configure environment variables
+Tests use no AWS. Integration tests use local S3 substitutes with real DuckDB,
+Parquet and JSON, including equal-time rows, month boundaries, reconciliation and
+injected failures. New raw setup only: python scripts/setup_raw.py. Conditional
+writes prevent accidental raw/state overwrite. Do not rerun setup for existing raw.
 
-Create `.env` in the repository root. Do not commit it.
+Defaults isolate processed data under v2/ and state at v2/state/state.json, leaving
+raw/ and legacy processed data unchanged. Read docs/MIGRATION_V2.txt before cloud
+execution. Populated legacy timestamp checkpoints are refused if selected manually.
+Use the same orchestrator locally and in Lambda. --gold-every was removed because
+each committed cycle must finish Analytics. The default 10 rows/two hours schedule
+is a low-cost demonstration cadence, not a real-time SLA or throughput claim.
 
-```dotenv
-AWS_ACCESS_KEY_ID=...
-AWS_SECRET_ACCESS_KEY=...
-AWS_REGION=ap-southeast-2
-S3_BUCKET=finpulse-lake
-BATCH_SIZE=10
-SCHEDULE_EXPRESSION=rate(2 hours)
-```
+## Dataset and references
 
-### 3. Prepare the raw layer once
+IBM synthetic data: https://www.kaggle.com/datasets/ealtman2019/credit-card-transactions
 
-This converts CSV inputs to Parquet, sorts transactions by timestamp, uploads the three source tables, and creates the processing state file.
+myFICO utilization and Amounts Owed:
+https://www.myfico.com/credit-education/credit-scores/amount-of-debt
 
-```bash
-python scripts/setup_raw.py
-```
+CFPB statistics motivate investigating utilization but do not validate this proxy.
+BCBS principles motivate monitoring, not certification of this implementation.
 
-### 4. Run one micro-batch locally
-
-```bash
-python run_pipeline.py
-```
-
-The runner executes one full cycle: **Producer -> DQ Gate -> Analytics**. Run it again to advance to the next batch.
-
-### 5. Open the dashboard
-
-```bash
-streamlit run src/dashboard/app.py
-```
-
-## Testing
-
-Run the test suite with:
-
-```bash
-pytest -q
-```
-
-The tests cover state progression, producer behavior, detection flags, Tier 1 routing, Tier 2 risk labels and over-limit rejection, analytics output, and orchestrator ordering/exhaustion behavior.
-
-## AWS deployment
-
-The repository includes a Lambda container image and deployment helpers.
-
-```bash
-# Build and push the image after setting the ECR URI in the environment.
-python scripts/push_ecr_image.py
-
-# Create or update the Lambda container and its two-hour EventBridge schedule.
-python scripts/deploy_aws.py
-```
-
-The deploy script defaults to a batch size of 10 and a `rate(2 hours)` EventBridge Scheduler expression. This is a cost-safe micro-batch cadence for the prototype: it reduces invocations twenty-fourfold compared with the earlier five-minute schedule while preserving incremental processing. The existing schedule name is retained so redeployment updates the current schedule instead of creating a second trigger. Review Lambda duration, Free Tier usage, IAM permissions, and image URI before increasing the cadence.
-
-## Limitations
-
-- The dataset is synthetic; results should not be interpreted as real customer behaviour.
-- CUR is a monthly spending proxy because statement balances and payment history are unavailable.
-- FICO/CUR rules are explainable review signals, not calibrated probability-of-default or fraud models.
-- High velocity is limited to one replayed micro-batch and should not be treated as a full behavioural model.
-- The single-Lambda orchestration is intentionally simple; independently scalable services would be appropriate in a production system.
-
-## Repository structure
-
-```text
-src/
-  producer/        # Next-batch reader, detection flags, state management
-  pipeline/        # Tier 1 and Tier 2 DQ gates, Silver and Quarantine writers
-  analytics/       # Gold fact/dimension materialisation
-  orchestrator/    # Sequential Lambda entry point
-  dashboard/       # Streamlit application and DuckDB query layer
-  config/          # Settings, logging, AWS clients
-scripts/
-  setup_raw.py     # One-time CSV -> Parquet -> S3 raw setup
-  deploy_aws.py    # Lambda + EventBridge Scheduler deployment
-  export_flagged_records.py
-tests/             # Unit and integration-oriented tests
-```
-
-## Author
-
-Le Nguyen Bao Khang<br>
-GitHub: [@KANH12](https://github.com/KANH12) · [LinkedIn](https://linkedin.com/in/khang-le-310131329)
+Author: Le Nguyen Bao Khang — https://github.com/KANH12

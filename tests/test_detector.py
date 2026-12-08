@@ -30,3 +30,19 @@ def test_detector_adds_ingestion_metadata_and_marks_critical_input_errors():
     assert result["flag_future_timestamp"].to_list() == [False, False, False, True]
     assert result["flag_high_velocity"].to_list() == [False, False, False, False]
     assert result["detection_summary"].to_list() == ["CLEAN", "TECHNICAL_ANOMALY", "TECHNICAL_ANOMALY", "TECHNICAL_ANOMALY"]
+
+
+def test_velocity_does_not_mix_users_with_same_card_index():
+    source = _transactions().with_columns(pl.Series('User',[1,2,3,4]), pl.lit(0).alias('Card'))
+    assert not any(attach_detection_flags(source)['flag_high_velocity'])
+    source = source.with_columns(pl.lit(1).alias('User'))
+    assert all(attach_detection_flags(source)['flag_high_velocity'])
+
+
+def test_nonfinite_amount_and_null_timestamp_are_flagged():
+    source = _transactions().with_columns(
+        pl.Series('Amount',[float('nan'),float('inf'),1.,1.]),
+        pl.Series('transaction_timestamp',[None,datetime(2024,1,1,tzinfo=timezone.utc),datetime(2024,1,1,tzinfo=timezone.utc),datetime(2024,1,1,tzinfo=timezone.utc)]))
+    result=attach_detection_flags(source)
+    assert result['flag_negative_amount'].to_list()==[True,True,False,False]
+    assert result['flag_null_field'].item(0)

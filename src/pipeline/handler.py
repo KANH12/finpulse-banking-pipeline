@@ -1,5 +1,6 @@
 import io
 import json
+from pathlib import PurePosixPath
 from datetime import datetime, timezone
 
 import polars as pl
@@ -24,9 +25,9 @@ def _write_quarantine(failed_df: pl.DataFrame, bronze_key: str, error_code_col: 
     settings = get_settings()
     client = get_s3_client()
 
-    batch_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    batch_ts = PurePosixPath(bronze_key).stem
     tier = "tier1" if "tier1" in error_code_col else "tier2"
-    key = f"{settings.s3_prefix_quarantine}{tier}/batch_{batch_ts}.json"
+    key = f"{settings.s3_prefix_quarantine}{tier}/{batch_ts}.json"
 
     records = []
     for row in failed_df.iter_rows(named=True):
@@ -47,12 +48,11 @@ def _write_quarantine(failed_df: pl.DataFrame, bronze_key: str, error_code_col: 
     log.info("Quarantine written", extra={"key": key, "rows": len(failed_df), "tier": tier})
 
 
-def _write_silver(passed_df: pl.DataFrame) -> str:
+def _write_silver(passed_df: pl.DataFrame, bronze_key: str) -> str:
     settings = get_settings()
     client = get_s3_client()
 
-    batch_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    key = f"{settings.s3_prefix_silver}batch_{batch_ts}.parquet"
+    key = f"{settings.s3_prefix_silver}{PurePosixPath(bronze_key).stem}.parquet"
 
     buf = io.BytesIO()
     passed_df.write_parquet(buf, compression="snappy")
@@ -87,7 +87,8 @@ def handler(event: dict, context) -> dict:
     log.info("Bronze loaded", extra={"rows": len(df), "bronze_key": bronze_key})
 
     # Tier 1 — Technical DQ
-    t1_passed, t1_failed = run_tier1(df)
+    silver_key = f"{get_settings().s3_prefix_silver}{PurePosixPath(bronze_key).stem}.parquet"
+    t1_passed, t1_failed = run_tier1(df, exclude_silver_key=silver_key)
     if len(t1_failed) > 0:
         _write_quarantine(t1_failed, bronze_key, "tier1_error_code")
 
@@ -96,13 +97,13 @@ def handler(event: dict, context) -> dict:
         return {"status": "OK", "t1_passed": 0, "t1_failed": len(t1_failed), "silver_rows": 0}
 
     # Tier 2 — Business Logic
-    t2_passed, t2_failed = run_tier2(t1_passed)
+    t2_passed, t2_failed = run_tier2(t1_passed, exclude_silver_key=silver_key)
     if len(t2_failed) > 0:
         _write_quarantine(t2_failed, bronze_key, "tier2_error_code")
 
     silver_key = None
     if len(t2_passed) > 0:
-        silver_key = _write_silver(t2_passed)
+        silver_key = _write_silver(t2_passed.with_columns(pl.lit(bronze_key).alias("source_bronze_key")), bronze_key)
 
     log.info(
         "Lambda 2 complete",

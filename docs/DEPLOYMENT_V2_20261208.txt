@@ -1,0 +1,50 @@
+FINPULSE V2 — AWS VALIDATION, 2026-12-08
+
+The Lambda pipeline was upgraded to the v2 image after isolated validation.
+Runtime: AWS Python 3.12.16 / Amazon Linux 2023 / glibc 2.34, x86_64.
+DuckDB 1.5.6, Polars 2.0.0, PyArrow 26.0.0, NumPy 2.4.6, Pandas 3.0.6
+were imported successfully in Lambda. httpfs is bundled and loads successfully.
+
+Local regression suite after deployment fixes: 42 tests passed.
+The real-source shakedown found a nullable-schema inference bug; v2 now preserves
+the enrichment schema explicitly. Source-reported failed transactions are also
+quarantined and cannot inflate accepted spending.
+
+Controlled fixture, isolated from the IBM replay:
+- 10 Bronze = 7 Silver + 3 Quarantine; 7 unique Gold IDs; no pending batch.
+- Gold: 2 Normal, 1 Subprime, 2 High, 1 Critical, 1 Not Applicable (Debit).
+- Credit dashboard: 6 transactions, 3 flagged transactions, 1 Critical,
+  2 latest-event review accounts and $250 flagged transaction value.
+- Deliberate failure after DQ checkpoint resumed without another Silver file.
+- A held S3 lease caused BUSY without advancing the cursor.
+
+First 3,000 original IBM source rows replayed through the upgraded main Lambda:
+- 3,000 Bronze = 2,624 Silver + 376 Quarantine; reconciliation gap zero.
+- 2,624 unique Gold IDs; checkpoint committed 3,000 source rows; no pending batch.
+- Gold: 497 High, 1,202 Normal and 925 Not Applicable.
+- Invocation round-trip times observed for these three calls: 9.58s, 3.30s,
+  3.42s. These include client/network/cold-start effects and are not a throughput
+  benchmark, percentile latency estimate or real-time SLA.
+- The original raw Parquet has 24,386,900 rows. This was a bounded replay sample,
+  not a completed processing run of the whole dataset.
+
+The existing schedule was paused during cutover and restored after reconciliation.
+Live counts can subsequently increase; the numbers above are a validation snapshot.
+This account refuses reserved concurrency=1 because of its unreserved quota.
+The orchestrator therefore uses an S3 conditional-write lease as its overlap guard.
+Lambda lease expiry is the remaining hard deadline plus 60s; local runs must stay
+within the documented one-hour lease. No extra data-processing service was added.
+
+Processed v2/ and validation namespaces are separate from legacy data. Existing
+raw and legacy results were preserved. The dashboard has a clearly labelled
+controlled rule demo with a namespace-aware cache; it does not mix fixture results
+with observed IBM replay counts or claim default-prediction accuracy.
+
+Rollback requires BOTH the previous image and previous environment variables,
+with the schedule paused first. Restoring only the image while keeping v2 paths
+would point old logic at the new dataset. Private rollback snapshots are retained
+outside Git; credentials and raw data are not part of the public release.
+
+Remaining scope limits: calendar-month spending proxy, static customer profile,
+no payments/opening balances/default labels, full-rebuild Gold with non-atomic
+multi-object publication. Existing academic DOCX/PPTX drafts are not rewritten.
