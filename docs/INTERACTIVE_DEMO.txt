@@ -27,6 +27,9 @@ Usage:
 1. Choose Interactive demo. Edit users (IDs 0,1,2,...), then their card profiles.
 2. Add up to 200 transactions in the editor. Transaction times are UTC.
 3. Send batch to Lambda. A submission starts a fresh, isolated scenario.
+   Once it succeeds, the previous successful demo in this browser session is
+   deleted: profiles, Bronze, Silver, Quarantine, Gold and checkpoint.
+   A failed processing run preserves the previous successful demo.
 4. Review Bronze/Silver/Quarantine counts, then the Risk Dashboard below the form.
 5. Retry the last submitted batch after a timeout/failure; this reuses its run ID.
    Repeated successful retries return the stored result without another batch.
@@ -41,7 +44,13 @@ Missing FICO or credit limit can reach Tier 2 for a data-quality demonstration.
 Negative amounts, future timestamps and source errors can reach Tier 1.
 Malformed form input is rejected before submission; it is not a pipeline DQ result.
 
-Each scenario is independent. To show cumulative spend, put several transactions
-in the same batch; a new submission does not append to a previous scenario.
+Each scenario replaces the previous successful scenario in the same session.
+To show cumulative spend, put several transactions in one batch; a new submission
+does not append to a previous scenario. The replacement first builds its own
+outputs, then removes the previous run prefix. Cleanup failures can be retried
+without reprocessing the new batch. A small tombstone outside the deleted run
+prevents retries from resurrecting old transactions; it contains only run IDs.
+Expired lease metadata is retained so conditional lock release remains safe.
+Other sessions and the fixed controlled fixture are not deleted.
 Synthetic data only. Thresholds are review rules, not a default prediction model.
 Displayed processing time is an observation for one invocation, not a benchmark.

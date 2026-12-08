@@ -29,7 +29,7 @@ def _records(frame):
 
 def render_demo_form():
     st.info('Interactive synthetic demo: create user/card profiles and transactions, then send a batch to AWS Lambda. Each run has separate Bronze, Silver, Quarantine, Gold and checkpoint data.')
-    st.caption('Use synthetic information only. User IDs: 0, 1, 2, ...; card IDs belong to each user. Times are UTC. Each submission is an independent scenario, limited to 200 transactions.')
+    st.caption('Use synthetic information only. User IDs: 0, 1, 2, ...; times are UTC. Each batch is limited to 200 transactions. A successful submission replaces and deletes your previous successful demo in this session; spending does not carry over.')
     with st.expander('Create a demo batch',expanded=True):
         with st.form('interactive_demo_input'):
             st.markdown('**1. User profiles**')
@@ -59,9 +59,9 @@ def render_demo_form():
         if submitted:
             try:
                 request=DemoRequest.model_validate({'run_id':uuid.uuid4().hex,'users':_records(users),
+                    'replace_run_id':st.session_state.get('interactive_demo_result',{}).get('run_id'),
                     'cards':_records(cards),'transactions':_records(tx)})
                 st.session_state['demo_pending_request']=request.model_dump(mode='json')
-                st.session_state.pop('interactive_demo_result',None)
             except ValueError as error:
                 st.warning('Check the input: '+str(error))
                 submitted=False
@@ -70,11 +70,12 @@ def render_demo_form():
             with st.spinner('Lambda is writing demo Bronze, checking DQ and building Gold…'):
                 try:
                     st.session_state['interactive_demo_result']=invoke_demo(st.session_state['demo_pending_request'])
-                    st.success('Batch completed on AWS. Results below show this run only.')
+                    st.success('Batch completed on AWS. Results below show the new batch. The previous successful demo was replaced when present.')
                 except Exception:
                     st.error('The demo could not complete. Retry the same batch; check AWS access and CloudWatch if it persists.')
     result=st.session_state.get('interactive_demo_result')
     if result:
+        st.caption('Latest successful demo result. New submissions replace this batch after processing succeeds.')
         st.code('Run ID: '+result['run_id']+'\nBronze: '+result['bronze_key'],language=None)
         st.caption(f"Lambda processing time for this run: {result['duration_seconds']:.3f}s (not a benchmark or SLA). Completed: {result['completed_at']}."+
             (' Returned the existing result; no duplicate batch was written.' if result.get('reused') else ''))

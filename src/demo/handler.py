@@ -7,6 +7,7 @@ import polars as pl
 from botocore.exceptions import ClientError
 from src.demo.models import DemoRequest, demo_namespace
 from src.demo.bronze import write_demo_bronze
+from src.demo.cleanup import ensure_not_retired, delete_previous_demo
 from src.config.settings import get_settings, settings_scope
 from src.config.aws_client import get_s3_client
 from src.orchestrator.lease import pipeline_lease, LeaseBusy
@@ -25,9 +26,12 @@ def _read_json(key):
 
 def _run(request,context):
     start=time.perf_counter();s=get_settings();client=get_s3_client()
+    ensure_not_retired(request.run_id)
     payload=request.model_dump(mode='json')
     request_key=s.s3_prefix_state+'request.json'
     saved=_read_json(request_key)
+    if saved is not None:
+        saved=DemoRequest.model_validate(saved).model_dump(mode='json')
     if saved is not None and saved!=payload:
         raise ValueError('This run ID already belongs to another request; create a new run')
     result_key=s.s3_prefix_state+'result.json'
@@ -81,5 +85,11 @@ def handler(event,context):
         'raw_cards_key':ns+'profiles/cards.parquet'})
     with settings_scope(scoped):
         try:
-            with pipeline_lease(context):return _run(request,context)
+            with pipeline_lease(context):
+                result=_run(request,context)
+                if request.replace_run_id:
+                    delete_previous_demo(request.replace_run_id,request.run_id,context)
+                    result={**result,'replaced_run_id':request.replace_run_id,'previous_demo_deleted':True}
+                    get_s3_client().put_object(Bucket=scoped.s3_bucket,Key=scoped.s3_prefix_state+'result.json',Body=json.dumps(result).encode())
+                return result
         except LeaseBusy:return {'status':'BUSY','run_id':request.run_id}

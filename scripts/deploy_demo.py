@@ -27,7 +27,7 @@ def deploy(image_uri):
         role=iam.create_role(RoleName=role_name,AssumeRolePolicyDocument=json.dumps(trust),Tags=tags)['Role']
     execution={'Version':'2012-10-17','Statement':[
         {'Effect':'Allow','Action':'s3:ListBucket','Resource':bucket},
-        {'Effect':'Allow','Action':['s3:GetObject','s3:PutObject'],'Resource':bucket+'/demo-interactive/*'},
+        {'Effect':'Allow','Action':['s3:GetObject','s3:PutObject','s3:DeleteObject'],'Resource':bucket+'/demo-interactive/*'},
         {'Effect':'Allow','Action':['logs:CreateLogGroup','logs:CreateLogStream','logs:PutLogEvents'],
          'Resource':f'arn:aws:logs:{s.aws_region}:{account}:log-group:/aws/lambda/{name}:*'}]}
     iam.put_role_policy(RoleName=role_name,PolicyName='DemoNamespaceOnly',PolicyDocument=json.dumps(execution))

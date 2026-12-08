@@ -136,8 +136,10 @@ are independent. Retry reuses the submitted run instead of adding its spend twic
 
 See [the demo flow and deployment notes](docs/INTERACTIVE_DEMO.txt). Deploy the
 dedicated function with `python scripts/deploy_demo.py --image-uri <ECR-image-uri>`.
-Each new submission is an independent scenario; include several transactions in
-one batch to demonstrate cumulative monthly spending.
+Each successful submission replaces and deletes the previous successful demo in
+that browser session. Processing failures preserve the previous result. Include
+several transactions in one batch to demonstrate cumulative monthly spending;
+new submissions do not carry over earlier spending.
 
 ## Dataset and references
 

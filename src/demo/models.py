@@ -33,12 +33,15 @@ class DemoTransaction(InputModel):
 
 class DemoRequest(InputModel):
     run_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    replace_run_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     users: list[DemoUser] = Field(min_length=1, max_length=50)
     cards: list[DemoCard] = Field(min_length=1, max_length=100)
     transactions: list[DemoTransaction] = Field(min_length=1, max_length=200)
 
     @model_validator(mode='after')
     def unique_profiles(self):
+        if self.replace_run_id == self.run_id:
+            raise ValueError('The replacement must use a new run ID')
         ids=[u.user_id for u in self.users]
         if sorted(ids) != list(range(len(ids))):
             raise ValueError('User IDs must be unique and consecutive: 0, 1, 2, ...')
