@@ -1,0 +1,36 @@
+RISK DASHBOARD — COMPLETE TRANSACTION EXPLORER AND COUNT CHART
+
+The previous transaction table returned only the latest 50 High/Critical rows.
+The replacement exposes every matching row through server-side pagination.
+The KPI area links directly to the All High/Critical transactions section.
+
+Filters: user, card within that user, High/Critical label, existing date window
+and event/ingestion date basis. Default global order: User, Card, event time,
+source row identity. Alternative global orders: newest event, highest proxy,
+highest amount. Table-header sorting applies only to the currently visible page.
+
+Page sizes: 25, 50, 100, 200, 500. The caption shows matching count, total flagged
+count in the date window, displayed row range and page count. No silent 50-row cap.
+Columns include account IDs, timestamps, amount, merchant/MCC, FICO, credit limit,
+risk label, CUR proxy, transaction identity and source Bronze key.
+
+Prepare CSV explicitly reads every matching row without LIMIT, preserving the
+same filters and global order. Download includes all pages. A prepared CSV is a
+snapshot and displays its own row count; prepare again for newly ingested data.
+CUR proxy is shown as percent in the table; CSV cur_ratio retains its raw ratio.
+
+The count chart now uses the full content width and a single Y axis because
+both series measure transaction counts. Purple columns show all accepted Credit
+transactions; the red line shows the High/Critical subset. Calendar gaps inside
+the observed range are filled with zero counts. No moving average or smoothing
+changes the counts.
+
+Auto grouping uses day for windows up to 120 days, week up to 730 days, then
+month. Users can explicitly choose Day, Week or Month. Aggregation preserves
+the total transaction and flagged counts. First/last buckets may be partial
+under the date filter. The donut is available under Transaction segment breakdown;
+its caption explicitly distinguishes transaction labels from account states.
+
+Only dashboard reads and rendering changed; ingestion and Lambda processing
+logic are unchanged. Restart Streamlit after deployment so imported query modules
+are reloaded along with app.py.

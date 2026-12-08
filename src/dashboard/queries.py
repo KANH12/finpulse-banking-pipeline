@@ -159,9 +159,67 @@ def load_mcc_breakdown(start_date=None,end_date=None,basis='ingestion', namespac
     return _gold('SELECT CAST(MCC AS VARCHAR) AS MCC, COUNT(*) AS txn_count, SUM(Amount) AS total_amount, AVG(cur_ratio) AS avg_cur FROM {source} {where} GROUP BY 1 ORDER BY total_amount DESC LIMIT 20',start_date,end_date,basis,namespace)
 
 @st.cache_data(ttl=60)
-def load_daily_trend(start_date=None,end_date=None,basis='ingestion', namespace=None):
+def load_daily_trend(start_date=None,end_date=None,basis='ingestion', namespace=None, granularity='day'):
+    if granularity not in ('day','week','month'):
+        raise ValueError('Unknown time grouping')
     column = _basis_column(basis)
-    return _gold(f"""SELECT DATE_TRUNC('day', CAST({column} AS TIMESTAMPTZ)) AS day,
+    return _gold(f"""SELECT DATE_TRUNC('{granularity}', CAST({column} AS TIMESTAMPTZ)) AS day,
         COUNT(*) AS txn_count, SUM(Amount) AS total_amount,
         COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS risk_count
         FROM {{source}} {{where}} GROUP BY 1 ORDER BY 1""",start_date,end_date,basis,namespace)
+
+FLAGGED_SORTS = {
+    'User / card / event time': '"User" ASC, "Card" ASC, transaction_timestamp ASC, source_row_id ASC',
+    'Newest transaction': 'transaction_timestamp DESC, source_row_id DESC',
+    'Highest CUR proxy': 'cur_ratio DESC, "User" ASC, "Card" ASC, source_row_id ASC',
+    'Highest amount': 'Amount DESC, "User" ASC, source_row_id ASC',
+}
+
+def _flagged_source(start_date,end_date,basis,namespace,user_id,card_id,risk_label):
+    paths=_gold_fact_path(namespace)
+    where=_ingestion_window_clause(start_date,end_date,basis)+" AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')"
+    params=[]
+    for column,value in [('User',user_id),('Card',card_id)]:
+        if value is not None:
+            if not isinstance(value,int) or isinstance(value,bool) or value<0:
+                raise ValueError('User and card filters must be nonnegative integers')
+            where+=f' AND "{column}" = ?';params.append(value)
+    if risk_label is not None:
+        if risk_label not in ('HIGH_RISK','CRITICAL_RISK'):raise ValueError('Unknown flagged risk label')
+        where+=' AND risk_label = ?';params.append(risk_label)
+    return f'read_parquet({sql_files(paths)}, union_by_name=true)',where,params,bool(paths)
+
+@st.cache_data(ttl=60)
+def load_flagged_accounts(start_date=None,end_date=None,basis='ingestion',namespace=None):
+    return _gold('''SELECT "User" AS user_id, "Card" AS card_id, COUNT(*) AS flagged_transactions
+        FROM {source} {where} AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')
+        GROUP BY 1,2 ORDER BY 1,2''',start_date,end_date,basis,namespace)
+
+_FLAGGED_COLUMNS='''"User", "Card", transaction_id, source_row_id, transaction_timestamp,
+    ingestion_timestamp, Amount, CAST("Merchant Name" AS VARCHAR) AS merchant_id,
+    CAST(MCC AS VARCHAR) AS MCC, risk_label, cur_ratio, fico_score, credit_limit,
+    flag_subprime, flag_high_velocity, is_fraud, source_bronze_key'''
+
+@st.cache_data(ttl=60)
+def load_flagged_page(start_date=None,end_date=None,basis='ingestion',namespace=None,
+                      user_id=None,card_id=None,risk_label=None,sort='User / card / event time',page=1,page_size=100):
+    if sort not in FLAGGED_SORTS:raise ValueError('Unknown transaction sort')
+    if not isinstance(page,int) or isinstance(page,bool) or page<1:raise ValueError('Invalid page')
+    if page_size not in (25,50,100,200,500):raise ValueError('Invalid page size')
+    source,where,params,exists=_flagged_source(start_date,end_date,basis,namespace,user_id,card_id,risk_label)
+    if not exists:return {'total':0,'rows':[],'page':1,'pages':1}
+    count=int(_frame(f'SELECT COUNT(*) AS n FROM {source} {where}',params).iloc[0]['n'])
+    pages=max(1,(count+page_size-1)//page_size);page=min(page,pages)
+    rows=_frame(f'SELECT {_FLAGGED_COLUMNS} FROM {source} {where} ORDER BY {FLAGGED_SORTS[sort]} LIMIT ? OFFSET ?',
+        params+[page_size,(page-1)*page_size]).to_dict(orient='records')
+    return {'total':count,'rows':rows,'page':page,'pages':pages}
+
+@st.cache_data(ttl=60,max_entries=8)
+def export_flagged_csv(start_date=None,end_date=None,basis='ingestion',namespace=None,
+                        user_id=None,card_id=None,risk_label=None,sort='User / card / event time'):
+    if sort not in FLAGGED_SORTS:raise ValueError('Unknown transaction sort')
+    source,where,params,exists=_flagged_source(start_date,end_date,basis,namespace,user_id,card_id,risk_label)
+    if not exists:return b''
+    # Explicit export only: no LIMIT, so the CSV includes every matching transaction.
+    frame=_frame(f'SELECT {_FLAGGED_COLUMNS} FROM {source} {where} ORDER BY {FLAGGED_SORTS[sort]}',params)
+    return frame.to_csv(index=False).encode('utf-8-sig')

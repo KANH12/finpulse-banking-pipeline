@@ -27,7 +27,6 @@ import plotly.graph_objects as go
 import pandas as pd
 import functools
 import logging
-import math
 
 def data_guard(func):
     @functools.wraps(func)
@@ -46,7 +45,6 @@ from src.dashboard.queries import (
     load_ingestion_date_bounds,
     load_risk_summary,
     load_risk_drivers,
-    load_recent_high_risk,
     load_credit_review_accounts,
     load_mcc_breakdown,
     load_daily_trend,
@@ -396,6 +394,7 @@ with tab_biz:
                   delta=None,
                   help="Distinct user-card accounts whose latest event in this window is High or Critical.")
         st.caption(f"Flagged share of Credit transactions in this window: {review_rate:.1f}%.")
+        st.markdown(f"[View all {review_queue:,} High/Critical transactions — filter by user and export CSV](#flagged-transactions)")
 
         # Status banner — plain text, no emoji
         if critical > 0:
@@ -455,11 +454,30 @@ with tab_biz:
 
         st.divider()
 
-        col_l, col_r = st.columns(2)
+        _label(f"Transaction Volume & Flagged Count — {basis_label}")
+        grouping = st.selectbox("Time grouping", ["Auto", "Day", "Week", "Month"],
+            key=f"trend_group_{namespace or 'ibm'}_{basis}")
+        span = (end_date - start_date).days if start_date and end_date else 0
+        granularity = ("month" if span > 730 else "week" if span > 120 else "day") if grouping == "Auto" else grouping.lower()
+        st.caption(f"Grouped by {granularity}. Columns = all accepted Credit transactions; red line = High/Critical transactions. Both use the same count axis. First/last periods may be partial under the date filter.")
+        trend_data = load_daily_trend(start_date, end_date, basis, namespace=namespace, granularity=granularity)
+        if trend_data:
+            from src.dashboard.risk_charts import prepare_trend, volume_risk_figure
+            trend_df = prepare_trend(trend_data, granularity)
+            st.plotly_chart(volume_risk_figure(trend_df, granularity), width="stretch")
+            if len(trend_df)==1:
+                st.caption("Only one period has data: the red series appears as a point. Choose a finer grouping or a wider window to show a line across periods.")
+            with st.expander("Period counts", expanded=False):
+                periods = trend_df[["day", "txn_count", "risk_count"]].copy()
+                periods["Flagged share (%)"] = (periods["risk_count"] / periods["txn_count"].replace(0, float('nan')) * 100).round(1)
+                st.dataframe(periods.rename(columns={"day":"Period start (UTC)","txn_count":"Accepted Credit","risk_count":"High / Critical"}),
+                    width="stretch", hide_index=True)
+        else:
+            st.caption("No accepted Credit transactions in this window.")
 
-        with col_l:
+        with st.expander("Transaction segment breakdown", expanded=False):
             _label("Risk Segment Distribution")
-            st.caption("Shows where the portfolio sits in the decision rules. A growing High/Critical share means the review workload is increasing.")
+            st.caption("Transaction labels within this window. Several flagged transactions can belong to the same account; this is not the distribution of current account states.")
             if risk_data:
                 risk_df = pd.DataFrame(risk_data)
                 fig = px.pie(
@@ -491,71 +509,6 @@ with tab_biz:
                     hide_index=True,
                     height=38 * (len(tbl) + 1) + 2,
                 )
-
-        with col_r:
-            _label(f"Daily Volume & Risk Count — {basis_label}")
-            st.caption("Bars show pipeline volume. The red line shows review-queue arrivals, helping separate higher risk from higher traffic.")
-            trend_data = load_daily_trend(start_date, end_date, basis, namespace=namespace)
-            if trend_data:
-                trend_df = pd.DataFrame(trend_data)
-                fig = go.Figure()
-                fig.add_trace(go.Bar(
-                    x=trend_df["day"], y=trend_df["txn_count"],
-                    name="Total", marker_color="#6366f1", opacity=0.65,
-                    hovertemplate="<b>%{x}</b><br>Total: %{y:,}<extra></extra>",
-                ))
-                fig.add_trace(go.Scatter(
-                    x=trend_df["day"], y=trend_df["risk_count"],
-                    name="High / Critical Risk",
-                    mode="lines+markers",
-                    line=dict(color="#dc2626", width=1.8),
-                    marker=dict(size=4),
-                    yaxis="y2",
-                    hovertemplate="<b>%{x}</b><br>Risk: %{y:,}<extra></extra>",
-                ))
-                fig.update_layout(**_layout(height=290))
-                fig.update_yaxes(title_text="Transactions", rangemode="tozero", tickformat=",d",
-                    dtick=max(1, math.ceil(float(trend_df["txn_count"].max()) / 5)))
-                fig.update_layout(
-                    yaxis2=dict(
-                        title="Risk Count",
-                        overlaying="y",
-                        side="right",
-                        rangemode="tozero",
-                        tick0=0,
-                        dtick=max(1, math.ceil(float(trend_df["risk_count"].max()) / 5)),
-                        tickformat=",d",
-                        gridcolor=GRID_COLOR,
-                        zeroline=False,
-                    )
-                )
-                st.plotly_chart(fig, width="stretch")
-
-                _label(f"Latest Days — {basis_label}")
-                latest_days = trend_df.sort_values("day", ascending=False).head(3).copy()
-                latest_days["Review rate"] = (
-                    latest_days["risk_count"] / latest_days["txn_count"] * 100
-                ).fillna(0).round(1).astype(str) + "%"
-                latest_days = latest_days.rename(
-                    columns={
-                        "day": "Date",
-                        "txn_count": "Transactions",
-                        "risk_count": "Flagged transactions",
-                    }
-                )
-                st.dataframe(
-                    latest_days[["Date", "Transactions", "Flagged transactions", "Review rate"]],
-                    width="stretch",
-                    hide_index=True,
-                    height=38 * (len(latest_days) + 1) + 2,
-                    column_config={
-                        "Date": st.column_config.DateColumn("Date"),
-                        "Transactions": st.column_config.NumberColumn("Transactions", format="%,d"),
-                        "Flagged transactions": st.column_config.NumberColumn("Flagged transactions", format="%,d"),
-                    },
-                )
-            else:
-                st.caption("No Gold data yet.")
 
         st.divider()
 
@@ -640,41 +593,7 @@ with tab_biz:
                 st.caption("No accounts currently need High/Critical review.")
 
         st.divider()
-        _label("Latest High/Critical Transactions")
-        st.caption(
-            "Transaction-level evidence for the account queue. The source fraud label is shown for reference only; "
-            "it is not an input to the FICO/CUR credit-review rules."
-        )
-        hr_records = load_recent_high_risk(limit=50, start_date=start_date, end_date=end_date, basis=basis, namespace=namespace)
-        if hr_records:
-            hr_df = pd.DataFrame(hr_records)
-            hr_df["transaction_timestamp"] = pd.to_datetime(hr_df["transaction_timestamp"], utc=True)
-            if "Amount" in hr_df.columns:
-                hr_df["Amount"] = hr_df["Amount"].apply(lambda x: f"${x:,.2f}" if x else "$0")
-            if "cur_ratio" in hr_df.columns:
-                hr_df["CUR proxy"] = (hr_df["cur_ratio"].astype(float) * 100).round(1).astype(str) + "%"
-                hr_df = hr_df.drop(columns=["cur_ratio"])
-            hr_df = hr_df.rename(columns={"is_fraud": "Source fraud label"})
-            show = [c for c in [
-                "transaction_timestamp", "Amount", "Merchant Name", "MCC", "risk_label", "User", "Card",
-                "CUR proxy", "flag_subprime", "flag_high_velocity", "Source fraud label",
-            ] if c in hr_df.columns]
-            st.dataframe(
-                hr_df[show],
-                width="stretch",
-                height=300,
-                column_config={
-                    "transaction_timestamp": st.column_config.DatetimeColumn("Transaction time (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
-                    "Merchant Name": st.column_config.TextColumn("Merchant ID"),
-                    "risk_label": st.column_config.TextColumn("Risk", width="small"),
-                    "Amount": st.column_config.TextColumn("Amount", width="small"),
-                    "CUR proxy": st.column_config.TextColumn("CUR proxy", width="small"),
-                    "flag_subprime": st.column_config.CheckboxColumn("Subprime"),
-                    "flag_high_velocity": st.column_config.CheckboxColumn("Batch activity"),
-                    "Source fraud label": st.column_config.TextColumn("Source fraud label", width="small"),
-                },
-            )
-        else:
-            st.caption("No high-risk transactions.")
+        from src.dashboard.flagged_explorer import render_flagged_explorer
+        render_flagged_explorer(start_date, end_date, basis, namespace, review_queue)
 
     biz_screen()
