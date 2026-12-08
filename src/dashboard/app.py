@@ -112,10 +112,15 @@ st.markdown(
 st.divider()
 st.caption("Synthetic IBM transactions replayed in micro-batches. Event dates describe the historical dataset; ingestion dates describe pipeline activity.")
 
-dataset = st.radio("Dataset", ["IBM historical replay", "Controlled rule demo"], horizontal=True, key="dataset_choice")
+dataset = st.radio("Dataset", ["IBM historical replay", "Controlled rule demo", "Interactive demo"], horizontal=True, key="dataset_choice")
 namespace = 'validation-20261208/' if dataset == 'Controlled rule demo' else None
-if namespace:
+if dataset == 'Controlled rule demo':
     st.info("Controlled rule demo: 10 deliberately constructed synthetic transactions for validating the rules and retry behavior. These are not observed portfolio results or default predictions.")
+elif dataset == 'Interactive demo':
+    from src.dashboard.demo_form import render_demo_form
+    namespace = render_demo_form()
+    if namespace is None:
+        st.stop()
 
 tab_de, tab_biz = st.tabs(["Pipeline Health", "Risk Dashboard"])
 

@@ -1,0 +1,47 @@
+INTERACTIVE DEMO — SEPARATE SYNTHETIC INGESTION PATH
+
+Entry points:
+- src/dashboard/demo_form.py: user/card/transaction editor; invokes the demo Lambda.
+- src/demo/models.py: bounded request validation, UTC convention and run ID guard.
+- src/demo/bronze.py: demo-only Bronze writer; never calls the replay producer.
+- src/demo/handler.py: dedicated Lambda entry point using shared DQ and Analytics.
+
+AWS function: finpulse-interactive-demo (no scheduler).
+Handler: src.demo.handler.handler.
+Storage layout for each submitted scenario:
+  demo-interactive/<32-character-run-id>/profiles/{users,cards}.parquet
+  demo-interactive/<run-id>/bronze/manual_batch.parquet
+  demo-interactive/<run-id>/silver/manual_batch.parquet
+  demo-interactive/<run-id>/quarantine/{tier1,tier2}/manual_batch.json
+  demo-interactive/<run-id>/gold/year=YYYY/month=MM/...
+  demo-interactive/<run-id>/state/{state,request,result}.json
+
+No writes to raw/, v2/ or validation-20261208/. No replay cursor is consumed.
+Settings use a context-local scope; the handler does not mutate os.environ.
+The replay handler, producer and schedule remain independent of this entry point.
+Demo Lambda IAM object permissions are restricted to demo-interactive/*.
+Dashboard credentials read its demo output and invoke only the dedicated function;
+the dashboard does not write Bronze directly.
+
+Usage:
+1. Choose Interactive demo. Edit users (IDs 0,1,2,...), then their card profiles.
+2. Add up to 200 transactions in the editor. Transaction times are UTC.
+3. Send batch to Lambda. A submission starts a fresh, isolated scenario.
+4. Review Bronze/Silver/Quarantine counts, then the Risk Dashboard below the form.
+5. Retry the last submitted batch after a timeout/failure; this reuses its run ID.
+   Repeated successful retries return the stored result without another batch.
+
+Default example: two users, two Credit cards with $100 limits, four transactions.
+User 0 (FICO 750) spends $20 then $70 => High at 90% monthly proxy.
+User 1 (FICO 600) spends $90 => Critical. A negative $5 transaction is quarantined.
+Expected: 4 Bronze = 3 Silver + 1 Quarantine; 2 flagged transactions;
+$160 flagged value; 1 Critical; 2 review accounts.
+
+Missing FICO or credit limit can reach Tier 2 for a data-quality demonstration.
+Negative amounts, future timestamps and source errors can reach Tier 1.
+Malformed form input is rejected before submission; it is not a pipeline DQ result.
+
+Each scenario is independent. To show cumulative spend, put several transactions
+in the same batch; a new submission does not append to a previous scenario.
+Synthetic data only. Thresholds are review rules, not a default prediction model.
+Displayed processing time is an observation for one invocation, not a benchmark.

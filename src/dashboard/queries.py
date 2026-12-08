@@ -1,5 +1,6 @@
 """Dashboard reads: empty storage is valid; failed reads raise, never look healthy."""
 import json
+import re
 from datetime import date
 import duckdb
 import streamlit as st
@@ -12,7 +13,7 @@ def _settings(namespace=None):
     settings=get_settings()
     if namespace is None:
         return settings
-    if namespace != 'validation-20261208/':
+    if namespace != 'validation-20261208/' and not re.fullmatch(r'demo-interactive/[a-f0-9]{32}/',namespace):
         raise ValueError('Unknown dashboard dataset')
     overrides={'s3_prefix_'+k:namespace+k+'/' for k in ['bronze','silver','gold','quarantine','state']}
     overrides['s3_state_key']=namespace+'state/state.json'

@@ -125,6 +125,20 @@ Use the same orchestrator locally and in Lambda. --gold-every was removed becaus
 each committed cycle must finish Analytics. The default 10 rows/two hours schedule
 is a low-cost demonstration cadence, not a real-time SLA or throughput claim.
 
+## Interactive transaction demo
+
+Choose **Interactive demo** to edit user profiles, card limits and a batch of up
+to 200 synthetic transactions. The dashboard invokes the dedicated
+`finpulse-interactive-demo` Lambda. Its separate `src/demo/bronze.py` writer stores
+Bronze under `demo-interactive/<run-id>/`; shared DQ and Analytics build the
+remaining layers in that same isolated run. Replay raw data, cursor and schedule
+are independent. Retry reuses the submitted run instead of adding its spend twice.
+
+See [the demo flow and deployment notes](docs/INTERACTIVE_DEMO.txt). Deploy the
+dedicated function with `python scripts/deploy_demo.py --image-uri <ECR-image-uri>`.
+Each new submission is an independent scenario; include several transactions in
+one batch to demonstrate cumulative monthly spending.
+
 ## Dataset and references
 
 IBM synthetic data: https://www.kaggle.com/datasets/ealtman2019/credit-card-transactions

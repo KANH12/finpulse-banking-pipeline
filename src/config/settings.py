@@ -1,6 +1,8 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from functools import lru_cache
+from contextvars import ContextVar
+from contextlib import contextmanager
 
 
 class Settings(BaseSettings):
@@ -42,5 +44,23 @@ class Settings(BaseSettings):
 
 
 @lru_cache(maxsize=1)
-def get_settings() -> Settings:
+def _default_settings() -> Settings:
     return Settings()
+
+_scoped_settings = ContextVar('finpulse_settings', default=None)
+
+def get_settings() -> Settings:
+    scoped = _scoped_settings.get()
+    return scoped if scoped is not None else _default_settings()
+
+# Keep the existing cache reset API for CLI callers and tests.
+get_settings.cache_clear = _default_settings.cache_clear
+
+@contextmanager
+def settings_scope(settings: Settings):
+    """Isolate a demo invocation without changing process environment or replay settings."""
+    token = _scoped_settings.set(settings)
+    try:
+        yield
+    finally:
+        _scoped_settings.reset(token)
