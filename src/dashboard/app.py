@@ -443,13 +443,13 @@ with tab_biz:
                 },
                 {
                     "Signal": "Critical risk",
-                    "Rule": "Simulated CUR > 85% AND FICO < 620",
+                    "Rule": "CUR > 85% AND FICO < 620",
                     "What it reflects": "Both configured signals occur together, creating the highest review priority within this simulation.",
                     "Analyst action": "Investigate first; validate customer, merchant, and transaction context.",
                 },
                 {
                     "Signal": "Batch activity",
-                    "Rule": "> 3 transactions per card in a micro-batch",
+                    "Rule": "More than 3 transactions per card in a micro-batch",
                     "What it reflects": "Multiple events in a replay batch; not a time-based velocity or fraud signal.",
                     "Analyst action": "Compare with historical customer behavior and merchant pattern.",
                 },
