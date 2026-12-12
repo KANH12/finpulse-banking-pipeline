@@ -73,3 +73,39 @@ def test_combo_chart_uses_one_count_axis_and_fills_calendar_gaps():
     assert fig.data[1].mode=='lines+markers'
     assert fig.data[0].yaxis==fig.data[1].yaxis
     assert 'yaxis2' not in fig.to_plotly_json()['layout']
+
+
+def test_account_queue_and_kpi_follow_selected_date_basis(lake):
+    root, settings, client = lake
+    importlib.import_module('src.orchestrator.handler').handler({'batch_size_override':100},None)
+    from src.dashboard import queries
+    path=next((root/settings.s3_prefix_gold).rglob('fact_transactions.parquet'))
+    seed=pl.read_parquet(path).row(0,named=True)
+    # An older transaction arrives later: ingestion order differs from event order.
+    early=datetime(2024,1,1,tzinfo=timezone.utc)
+    late=early+timedelta(days=1)
+    arrival=datetime(2026,12,12,tzinfo=timezone.utc)
+    rows=[{**seed,'User':0,'Card':0,'transaction_timestamp':early,
+           'ingestion_timestamp':arrival+timedelta(hours=1),'source_row_id':1,
+           'risk_label':'NORMAL','cur_ratio':.2},
+          {**seed,'User':0,'Card':0,'transaction_timestamp':late,
+           'ingestion_timestamp':arrival,'source_row_id':2,
+           'risk_label':'CRITICAL_RISK','cur_ratio':.9}]
+    # Keep a single fact file so other account/month rows cannot affect this scenario.
+    for other in (root/settings.s3_prefix_gold).rglob('fact_transactions.parquet'):
+        if other!=path: other.unlink()
+    pl.DataFrame(rows).write_parquet(path)
+    queries.st.cache_data.clear()
+    events=queries.load_credit_review_accounts(basis='event')
+    assert len(events)==1
+    assert events[0]['latest_signal_at']==late
+    assert queries.load_risk_drivers(basis='event')['review_accounts']==1
+    assert queries.load_credit_review_accounts(basis='ingestion')==[]
+    assert queries.load_risk_drivers(basis='ingestion')['review_accounts']==0
+    # When both records need review, the displayed timestamp follows the same basis.
+    rows[0]['risk_label']='HIGH_RISK'
+    pl.DataFrame(rows).write_parquet(path)
+    queries.st.cache_data.clear()
+    ingested=queries.load_credit_review_accounts(basis='ingestion')
+    assert ingested[0]['latest_signal_at']==arrival+timedelta(hours=1)
+    assert ingested[0]['latest_transaction_at']==early

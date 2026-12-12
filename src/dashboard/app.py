@@ -110,11 +110,12 @@ st.markdown(
 st.divider()
 st.caption("Synthetic IBM transactions replayed in micro-batches. Event dates describe the historical dataset; ingestion dates describe pipeline activity.")
 
-dataset = st.radio("Dataset", ["IBM historical replay", "Controlled rule demo", "Interactive demo"], horizontal=True, key="dataset_choice")
-namespace = 'validation-20261208/' if dataset == 'Controlled rule demo' else None
-if dataset == 'Controlled rule demo':
-    st.info("Controlled rule demo: 10 deliberately constructed synthetic transactions for validating the rules and retry behavior. These are not observed portfolio results or default predictions.")
-elif dataset == 'Interactive demo':
+dataset_options = ["IBM historical replay", "Interactive demo"]
+if st.session_state.get("dataset_choice") not in (None, *dataset_options):
+    st.session_state["dataset_choice"] = dataset_options[0]
+dataset = st.radio("Dataset", dataset_options, horizontal=True, key="dataset_choice")
+namespace = None
+if dataset == 'Interactive demo':
     from src.dashboard.demo_form import render_demo_form
     namespace = render_demo_form()
     if namespace is None:
@@ -329,7 +330,20 @@ with tab_biz:
         _label("Risk Analysis Window")
         basis_label = st.radio("Date basis", ["Transaction date", "Ingestion date"], horizontal=True, key="date_basis")
         basis = "event" if basis_label == "Transaction date" else "ingestion"
-        st.caption("Credit cards only. CUR proxy = accepted calendar-month spending / credit limit; payments and statement balances are unavailable. Thresholds prioritize review and do not predict default.")
+        st.caption("Credit cards only. Simulated CUR = accepted cumulative spending in the UTC transaction month / supplied credit limit. The model assumes zero opening debt and full settlement at month-end. Actual within-month repayments can make this value higher than actual utilization.")
+        with st.expander("Simulated CUR assumptions and limitations", expanded=False):
+            st.markdown(
+                "Each User/Card starts a UTC calendar month of **transaction time** with zero simulated debt. "
+                "Full settlement is assumed at month-end, with no within-month repayments, refunds, interest or fees. "
+                "Accepted cumulative monthly spending therefore represents the simulated outstanding balance. "
+                "Ingestion time only records when data arrives; changing the display date basis does not change the calculation period."
+            )
+            st.warning(
+                "Customers who actually repay during the month and spend again may receive a higher simulated CUR "
+                "than their actual balance-to-limit ratio. This can create review flags even after repayment. "
+                "Use observed balance snapshots or payment events to resolve this limitation. "
+                "The 85% and FICO 620 cutoffs are project settings, not validated default-prediction thresholds."
+            )
         min_ingestion_date, max_ingestion_date = load_ingestion_date_bounds(basis, namespace=namespace)
         start_date = end_date = None
         if min_ingestion_date and max_ingestion_date:
@@ -376,8 +390,8 @@ with tab_biz:
 
         _label("Portfolio Risk Posture")
         st.caption(
-            "A transaction enters the review queue when monthly spend-to-limit proxy is above 85%. "
-            "It becomes Critical when CUR >85% and FICO is below 620."
+            "A transaction enters the review queue when simulated CUR is above 85%. "
+            "It becomes Critical when simulated CUR >85% and FICO is below 620. These are configured review rules."
         )
 
         # KPI strip: each metric answers a decision question for the risk analyst.
@@ -389,22 +403,23 @@ with tab_biz:
         c3.metric("Flagged value ($)", f"${review_exposure:,.0f}",
                   help="Sum of flagged transaction amounts; not outstanding balance, credit exposure or expected loss.")
         c4.metric("Critical transactions", f"{critical:,}",
-                  help="Highest-priority cases: highly utilized credit combined with a subprime FICO score.")
+                  help="Configured highest-priority cases: simulated CUR above 85% combined with FICO below 620.")
         c5.metric("Review accounts", f"{int(risk_drivers.get('review_accounts', 0)):,}",
                   delta=None,
                   help="Distinct user-card accounts whose latest event in this window is High or Critical.")
         st.caption(f"Flagged share of Credit transactions in this window: {review_rate:.1f}%.")
-        st.markdown(f"[View all {review_queue:,} High/Critical transactions — filter by user and export CSV](#flagged-transactions)")
 
         # Status banner — plain text, no emoji
         if critical > 0:
             st.error(
-                f"{critical:,} CRITICAL RISK transactions — CUR >85% combined with Subprime FICO (<620). "
-                f"Immediate review recommended."
+                f"{critical:,} CRITICAL RISK transactions — simulated CUR >85% combined with Subprime FICO (<620). "
+                f"Review the model assumptions and available balance/payment information."
+                f"\n\n[View all {review_queue:,} High/Critical transactions](#flagged-transactions)"
             )
         elif high > 0:
             st.warning(
-                f"{high:,} HIGH RISK transactions — monthly spend-to-limit proxy exceeds the chosen 85% threshold."
+                f"{high:,} HIGH RISK transactions — simulated CUR exceeds the chosen 85% threshold."
+                f"\n\n[View all {review_queue:,} High/Critical transactions](#flagged-transactions)"
             )
         else:
             if total_txn:
@@ -415,9 +430,9 @@ with tab_biz:
         with st.expander("How to interpret the risk signals", expanded=False):
             guide = pd.DataFrame([
                 {
-                    "Signal": "High monthly spend-to-limit proxy",
-                    "Rule": "CUR > 85%",
-                    "What it reflects": "The card's monthly accepted-spend proxy is close to its credit limit.",
+                    "Signal": "High simulated CUR",
+                    "Rule": "Simulated CUR > 85%",
+                    "What it reflects": "The simulated outstanding balance exceeds 85% of the supplied limit under the monthly settlement assumptions.",
                     "Analyst action": "Review spending history and obtain actual balance/payment information.",
                 },
                 {
@@ -428,8 +443,8 @@ with tab_biz:
                 },
                 {
                     "Signal": "Critical risk",
-                    "Rule": "CUR > 85% AND FICO < 620",
-                    "What it reflects": "Two complementary review signals occur together, creating the highest review priority.",
+                    "Rule": "Simulated CUR > 85% AND FICO < 620",
+                    "What it reflects": "Both configured signals occur together, creating the highest review priority within this simulation.",
                     "Analyst action": "Investigate first; validate customer, merchant, and transaction context.",
                 },
                 {
@@ -443,8 +458,8 @@ with tab_biz:
 
         _label("What Is Driving the Review Queue")
         d1, d2, d3, d4 = st.columns(4)
-        d1.metric("CUR above 85%", f"{int(risk_drivers.get('high_cur_count', 0) or 0):,}",
-                  help="Transactions with high credit utilization. This is the direct High Risk trigger.")
+        d1.metric("Simulated CUR above 85%", f"{int(risk_drivers.get('high_cur_count', 0) or 0):,}",
+                  help="Transactions with simulated CUR above 85%. This is the configured High Risk trigger; actual within-month repayments are not modeled.")
         d2.metric("FICO below 620", f"{int(risk_drivers.get('subprime_count', 0) or 0):,}",
                   help="Transactions linked to a subprime customer profile.")
         d3.metric("Both signals", f"{int(risk_drivers.get('dual_factor_count', 0) or 0):,}",
@@ -515,8 +530,8 @@ with tab_biz:
         col_m1, col_m2 = st.columns(2)
 
         with col_m1:
-            _label("MCC Category — Volume & Avg Spend-to-Limit Proxy")
-            st.caption("Prioritize merchant categories with both meaningful spend and warm/red CUR coloring; they concentrate utilization pressure.")
+            _label("MCC Category — Volume & Avg Simulated CUR")
+            st.caption("Colors show average simulated CUR for transactions in each merchant category, under the same monthly settlement assumptions.")
             mcc_data = load_mcc_breakdown(start_date, end_date, basis, namespace=namespace)
             if mcc_data:
                 mcc_df = pd.DataFrame(mcc_data).head(15)
@@ -528,7 +543,7 @@ with tab_biz:
                     color="avg_cur",
                     color_continuous_scale=["#16a34a", "#d97706", "#dc2626"],
                     color_continuous_midpoint=0.5,
-                    labels={"total_amount": "Total Amount ($)", "avg_cur": "Avg CUR"},
+                    labels={"total_amount": "Total Amount ($)", "avg_cur": "Avg simulated CUR"},
                     text="txn_count",
                 )
                 fig.update_traces(
@@ -539,14 +554,14 @@ with tab_biz:
                 fig.update_yaxes(type="category")
                 fig.update_layout(
                     **_layout(height=380),
-                    coloraxis_colorbar=dict(title="Avg proxy", tickformat=".0%", len=0.55, thickness=10),
+                    coloraxis_colorbar=dict(title="Avg simulated CUR", tickformat=".0%", len=0.55, thickness=10),
                 )
                 st.plotly_chart(fig, width="stretch")
 
         with col_m2:
             _label("Credit Review Queue — High/Critical Accounts")
             st.caption(
-                "One row per user-card account whose latest event in the selected window needs review. Peak proxy is historical within this window; "
+                "One row per user-card account whose latest event by the selected Date basis needs review. Peak simulated CUR is historical within this window; "
                 "this is a review queue, not a default decision."
             )
             account_records = load_credit_review_accounts(
@@ -554,15 +569,15 @@ with tab_biz:
             )
             if account_records:
                 account_df = pd.DataFrame(account_records)
-                account_df["Latest CUR proxy"] = (account_df["latest_cur_ratio"] * 100).round(1).astype(str) + "%"
+                account_df["Latest simulated CUR"] = (account_df["latest_cur_ratio"] * 100).round(1).astype(str) + "%"
                 account_df["latest_signal_at"] = pd.to_datetime(account_df["latest_signal_at"], utc=True)
-                account_df["Peak CUR"] = (
+                account_df["Peak simulated CUR"] = (
                     account_df["peak_cur_ratio"].astype(float) * 100
                 ).round(1).astype(str) + "%"
                 account_df = account_df.rename(
                     columns={
                         "user_id": "User ID",
-                        "card_index": "Card",
+                        "card_index": "Card index",
                         "risk_label": "Risk level",
                         "has_subprime_signal": "Subprime",
                         "flagged_transactions": "Flagged transactions",
@@ -570,7 +585,7 @@ with tab_biz:
                     }
                 )
                 show = [
-                    "User ID", "Card", "Risk level", "Latest CUR proxy", "Peak CUR", "Subprime",
+                    "User ID", "Card index", "Risk level", "Latest simulated CUR", "Peak simulated CUR", "Subprime",
                     "Flagged transactions", "Latest signal",
                 ]
 
@@ -580,15 +595,15 @@ with tab_biz:
                     height=380,
                     column_config={
                         "User ID": st.column_config.NumberColumn("User ID", format="%d"),
-                        "Card": st.column_config.NumberColumn("Card", format="%d"),
+                        "Card index": st.column_config.NumberColumn("Card index", format="%d", help="Index within the user profile; User ID + Card index identifies a card."),
                         "Risk level": st.column_config.TextColumn("Risk", width="small"),
-                        "Peak CUR": st.column_config.TextColumn("Peak CUR", width="small"),
+                        "Peak simulated CUR": st.column_config.TextColumn("Peak simulated CUR", width="small"),
                         "Subprime": st.column_config.CheckboxColumn("Subprime"),
                         "Flagged transactions": st.column_config.NumberColumn("Flagged txns", format="%,d"),
-                        "Latest signal": st.column_config.DatetimeColumn("Latest ingestion (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
+                        "Latest signal": st.column_config.DatetimeColumn("Latest transaction (UTC)" if basis == "event" else "Latest ingestion (UTC)", format="YYYY-MM-DD HH:mm:ss", width="medium"),
                     },
                 )
-                st.caption(f"{len(account_df):,} account(s), ordered by latest review priority and latest CUR proxy")
+                st.caption(f"{len(account_df):,} account(s), ordered by latest review priority and latest simulated CUR")
             else:
                 st.caption("No accounts currently need High/Critical review.")
 

@@ -17,12 +17,13 @@ def render_flagged_explorer(start_date,end_date,basis,namespace,total_flagged):
     user_id=c1.selectbox('User',[None]+users,key='flagged_user_'+scope,
         format_func=lambda u:'All users' if u is None else f'User {u} — {counts[u]:,} flagged')
     cards=sorted({int(x['card_id']) for x in accounts if x['user_id']==user_id})
-    card_id=c2.selectbox('Card',[None]+cards,disabled=user_id is None,key=f'flagged_card_{scope}_{user_id}',
-        format_func=lambda c:'All cards' if c is None else f'Card {c}')
+    card_id=c2.selectbox('Card index',[None]+cards,disabled=user_id is None,key=f'flagged_card_{scope}_{user_id}',
+        format_func=lambda c:'All cards' if c is None else f'Card index {c}')
     risk=c3.selectbox('Risk label',[None,'HIGH_RISK','CRITICAL_RISK'],key='flagged_risk_'+scope,
         format_func=lambda r:r or 'High + Critical')
     s1,s2=st.columns([3,1])
     sort=s1.selectbox('Order all results by',list(FLAGGED_SORTS),key='flagged_sort_'+scope,
+        format_func=lambda label: 'Highest simulated CUR' if label == 'Highest CUR proxy' else label,
         help='This ordering applies across all pages. Clicking a table header only sorts the currently displayed page.')
     size=s2.selectbox('Rows per page',[25,50,100,200,500],index=2,key='flagged_size_'+scope)
     args=dict(start_date=start_date,end_date=end_date,basis=basis,namespace=namespace,user_id=user_id,
@@ -43,11 +44,11 @@ def render_flagged_explorer(start_date,end_date,basis,namespace,total_flagged):
            'transaction_id','source_row_id','source_bronze_key','flag_subprime','flag_high_velocity','is_fraud']]
     st.dataframe(df,width='stretch',hide_index=True,height=430,column_config={
         'User':st.column_config.NumberColumn('User',format='%d'),
-        'Card':st.column_config.NumberColumn('Card',format='%d'),
+        'Card':st.column_config.NumberColumn('Card index',format='%d',help='Index within the user profile; User + Card index identifies a card.'),
         'transaction_timestamp':st.column_config.DatetimeColumn('Transaction time (UTC)',format='YYYY-MM-DD HH:mm:ss'),
         'ingestion_timestamp':st.column_config.DatetimeColumn('Ingested (UTC)',format='YYYY-MM-DD HH:mm:ss'),
         'Amount':st.column_config.NumberColumn('Amount ($)',format='$%.2f'),
-        'cur_ratio':st.column_config.NumberColumn('CUR proxy (%)',format='%.1f',help='Monthly accepted spend / credit limit, shown as a percentage.'),
+        'cur_ratio':st.column_config.NumberColumn('Simulated CUR (%)',format='%.1f',help='Accepted cumulative UTC transaction-month spending / supplied credit limit, shown as a percentage. Assumes full settlement at month-end and no within-month repayments, refunds, interest or fees.'),
         'merchant_id':st.column_config.TextColumn('Merchant ID'),
         'risk_label':st.column_config.TextColumn('Risk'),
         'fico_score':st.column_config.NumberColumn('FICO',format='%d'),

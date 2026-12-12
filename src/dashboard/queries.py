@@ -117,16 +117,19 @@ def load_quarantine_records(limit=200, filter_error=None, namespace=None):
 def load_risk_summary(start_date=None,end_date=None,basis='ingestion', namespace=None):
     return _gold('SELECT risk_label, COUNT(*) AS count, SUM(Amount) AS total_amount FROM {source} {where} GROUP BY 1 ORDER BY 2 DESC',start_date,end_date,basis,namespace)
 
-_ACCOUNT_CTE = """WITH scoped AS (SELECT * FROM {source} {where}), ranked AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY "User", "Card" ORDER BY transaction_timestamp DESC, source_row_id DESC) AS rn,
+def _account_cte(basis):
+    column = _basis_column(basis)
+    order = f"{column} DESC, transaction_timestamp DESC, source_row_id DESC"
+    return """WITH scoped AS (SELECT * FROM {source} {where}), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY "User", "Card" ORDER BY __ACCOUNT_ORDER__) AS rn,
         MAX(cur_ratio) OVER (PARTITION BY "User", "Card") AS peak_cur_ratio,
         SUM(CASE WHEN risk_label IN ('HIGH_RISK','CRITICAL_RISK') THEN 1 ELSE 0 END) OVER (PARTITION BY "User", "Card") AS flagged_transactions
     FROM scoped)
-"""
+""".replace("__ACCOUNT_ORDER__", order)
 
 @st.cache_data(ttl=60)
 def load_risk_drivers(start_date=None,end_date=None,basis='ingestion', namespace=None):
-    rows = _gold(_ACCOUNT_CTE + """SELECT COUNT(*) AS credit_transactions,
+    rows = _gold(_account_cte(basis) + """SELECT COUNT(*) AS credit_transactions,
       COUNT(*) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS review_queue,
       COALESCE(SUM(Amount) FILTER (WHERE risk_label IN ('HIGH_RISK','CRITICAL_RISK')),0) AS review_exposure,
       COUNT(*) FILTER (WHERE rn=1 AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')) AS review_accounts,
@@ -138,9 +141,9 @@ def load_risk_drivers(start_date=None,end_date=None,basis='ingestion', namespace
 
 @st.cache_data(ttl=60)
 def load_credit_review_accounts(limit=50,start_date=None,end_date=None,basis='ingestion', namespace=None):
-    return _gold(_ACCOUNT_CTE + f"""SELECT "User" AS user_id, "Card" AS card_index,
+    return _gold(_account_cte(basis) + f"""SELECT "User" AS user_id, "Card" AS card_index,
         risk_label, peak_cur_ratio, cur_ratio AS latest_cur_ratio, flag_subprime AS has_subprime_signal,
-        flagged_transactions, ingestion_timestamp AS latest_signal_at, transaction_timestamp AS latest_transaction_at,
+        flagged_transactions, {_basis_column(basis)} AS latest_signal_at, transaction_timestamp AS latest_transaction_at,
         year(transaction_timestamp) AS signal_year, month(transaction_timestamp) AS signal_month,
         fico_score, credit_limit, card_type
         FROM ranked WHERE rn=1 AND risk_label IN ('HIGH_RISK','CRITICAL_RISK')
